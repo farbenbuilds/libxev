@@ -23,10 +23,10 @@
       # Other overlays
       (final: prev: rec {
         zigpkgs = inputs.zig.packages.${prev.system};
-        zig = inputs.zig.packages.${prev.system}."0.16.0";
+        zig = zigpkgs."0.17.1";
 
         # Our package
-        libxev = prev.callPackage ./nix/package.nix {};
+        libxev = prev.callPackage ./nix/package.nix {inherit zig;};
       })
     ];
 

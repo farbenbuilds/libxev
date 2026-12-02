@@ -17,14 +17,10 @@ stdenv.mkDerivation rec {
 
   dontConfigure = true;
 
-  preBuild = ''
-    # Necessary for zig cache to work
-    export HOME=$TMPDIR
-  '';
-
   installPhase = ''
     runHook preInstall
-    zig build -Doptimize=ReleaseFast -Demit-man-pages --prefix $out install
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+    zig build -Doptimize=fast -Demit-man-pages --prefix "$out" install
     runHook postInstall
   '';
 

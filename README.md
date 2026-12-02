@@ -114,8 +114,8 @@ Additionally, the `std.Io` interface is still very new and unstable and
 doesn't expose all the operations necessary to bring parity with libxev.
 
 We will investigate better, more idiomatic integrations with `std.Io`
-in the future. For now, libxev continues to work Zig 0.16 but mostly as
-it did in prior Zig versions and doesn't integrate with `std.Io`.
+in the future. For now, libxev works with Zig 0.17 without integrating with
+`std.Io`.
 
 ## Example
 
@@ -291,9 +291,8 @@ directory.
 
 # Build
 
-Build requires the installation of the Zig 0.16. libxev follows stable
-Zig releases and generally does not support nightly builds. When a stable
-release is imminent we may have a branch that supports it.
+Build requires Zig 0.17.0 or later in the 0.17 series. CI and the Nix
+development shell use Zig 0.17.1.
 **libxev has no other build dependencies.**
 
 Once installed, `zig build install` on its own will build the full library and output
@@ -320,7 +319,7 @@ and epoll test suite.
  the below shows how to cross-compile and build the tests for macOS from Linux:
 
  ```sh
- $ zig build -Dtarget=aarch64-macos -Dinstall-tests
+ $ zig build install -Dtarget=aarch64-macos
  ...
 
  $ file zig-out/bin/xev-test
