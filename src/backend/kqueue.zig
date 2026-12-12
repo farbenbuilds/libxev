@@ -727,7 +727,8 @@ pub const Loop = struct {
     }
 
     fn timer_next(self: *Loop, next_ms: u64) posix.timespec {
-        self.update_now();
+        // Only compile-time tests supply their own clock sample.
+        if (!builtin.is_test or !@inComptime()) self.update_now();
         return timer_deadline.after_ms(self.cached_now, next_ms);
     }
 
@@ -3397,6 +3398,19 @@ test "kqueue: timer_carries_second" {
     const deadline_ms = deadline.sec * std.time.ms_per_s + @divFloor(deadline.nsec, std.time.ns_per_ms);
     try std.testing.expect(deadline_ms >= before + 1002);
     try std.testing.expectEqual(loop.now() + 1002, deadline_ms);
+}
+
+test "kqueue: timer_carries_second on arm" {
+    const deadline = comptime blk: {
+        var loop: Loop = undefined;
+        loop.submissions = .{};
+        loop.cached_now = .{ .sec = 4, .nsec = 999_500_000 };
+        var completion: Completion = undefined;
+        loop.timer(&completion, 1002, null, noopCallback);
+        break :blk completion.op.timer.next;
+    };
+    try std.testing.expectEqual(6, deadline.sec);
+    try std.testing.expectEqual(1_500_000, deadline.nsec);
 }
 
 const CancelProbe = struct {
