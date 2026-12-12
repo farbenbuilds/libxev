@@ -312,11 +312,16 @@ pub const Loop = struct {
                 }
             }
 
-            // If we have processed enough event, we break out of the loop.
-            if (wait_rem == 0) break;
+            // Local callbacks can stop the loop or retire the last active operation.
+            if (wait == 0) {
+                if (self.flags.stopped or self.active == 0) break;
+            } else if (wait_rem == 0) break;
 
             // Determine our next timeout based on the timers.
             const timeout: ?windows.DWORD = timeout: {
+                // Poll one batch even when local work was already dispatched.
+                if (wait == 0) break :timeout 0;
+
                 // If we have a timer, we want to set the timeout to our next timer value. If we
                 // have no timer, we wait forever.
                 const t = self.timers.peek() orelse break :timeout null;
@@ -2437,4 +2442,101 @@ test "iocp: timer_carries_second" {
     var loop: Loop = undefined;
     loop.cached_now = 4_999_500_000;
     try std.testing.expectEqual(6_001_500_000, loop.timer_next(1002));
+}
+
+test "iocp: no_wait polls one ready batch after local completions" {
+    const testing = std.testing;
+    const Probe = struct {
+        local: bool = false,
+        packets: usize = 0,
+        message: windows.exp.JOB_OBJECT_MSG_TYPE = undefined,
+        post_result: windows.PostQueuedCompletionStatusError!void = {},
+
+        fn callback(ud: ?*anyopaque, loop: *Loop, c: *Completion, result: Result) CallbackAction {
+            const probe: *@This() = @ptrCast(@alignCast(ud.?));
+            if (result == .noop) {
+                probe.local = true;
+                return .disarm;
+            }
+
+            assert(probe.local);
+            probe.message = (result.job_object catch return .disarm).message.type;
+            probe.packets += 1;
+            if (probe.packets != 1) return .disarm;
+
+            // Only a second dequeue can observe a packet posted during dispatch.
+            const exit = windows.exp.JOB_OBJECT_MSG_TYPE.JOB_OBJECT_MSG_EXIT_PROCESS;
+            probe.post_result = windows.PostQueuedCompletionStatus(loop.iocp_handle, @backingInt(exit), @intFromPtr(c), null);
+            return .rearm;
+        }
+    };
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var probe: Probe = .{};
+    // Use the keyed packet path without attaching a process to a job.
+    var target: Completion = .{
+        .op = .{ .job_object = .{ .job = loop.iocp_handle, .userdata = null, .associated = true } },
+        .callback = Probe.callback,
+        .userdata = &probe,
+    };
+    loop.add(&target);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, loop.active);
+    try testing.expectEqual(0, probe.packets);
+
+    var local: Completion = .{
+        .result = .{ .noop = {} },
+        .callback = Probe.callback,
+        .userdata = &probe,
+    };
+    loop.completions.push(&local);
+    const start = windows.exp.JOB_OBJECT_MSG_TYPE.JOB_OBJECT_MSG_NEW_PROCESS;
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, @backingInt(start), @intFromPtr(&target), null);
+    try loop.run(.no_wait);
+    try testing.expect(probe.local);
+    try testing.expectEqual(1, probe.packets);
+    try testing.expectEqual(start, probe.message);
+    try probe.post_result;
+    try testing.expect(target.state() == .active);
+    try testing.expect(target.result == null);
+    try testing.expectEqual(1, loop.active);
+
+    try loop.run(.no_wait);
+    try testing.expectEqual(2, probe.packets);
+    try testing.expectEqual(.JOB_OBJECT_MSG_EXIT_PROCESS, probe.message);
+    try testing.expect(target.state() == .dead);
+    try testing.expectEqual(0, loop.active);
+    try testing.expect(loop.done());
+}
+
+test "iocp: no_wait only consumes null wakeups while active and running" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+    var local: Completion = .{ .result = .{ .noop = {} } };
+    loop.completions.push(&local);
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, 0, 0, null);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, try windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 0, false));
+
+    var timer: Completion = undefined;
+    loop.timer(&timer, 60_000, null, noopCallback);
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, 0, 0, null);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, loop.active);
+    try testing.expectError(error.Timeout, windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 0, false));
+
+    local.callback = struct {
+        fn stop(_: ?*anyopaque, l: *Loop, _: *Completion, _: Result) CallbackAction {
+            l.stop();
+            return .disarm;
+        }
+    }.stop;
+    loop.completions.push(&local);
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, 0, 0, null);
+    try loop.run(.no_wait);
+    try testing.expect(loop.stopped());
+    try testing.expectEqual(1, try windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 0, false));
 }
