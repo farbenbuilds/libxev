@@ -103,8 +103,16 @@ some point (in about 5 seconds), this will call the registered `timerCallback`.
 
 ## KQUEUE CANCELLATION
 
-The loop decides a *.cancel* request at the start of a tick. Keep both
-completions and their buffers alive through their respective callbacks.
+Keep the target and cancel completions, buffers and callback data alive
+at stable addresses until both callbacks have returned, in either order.
+If no target callback is due, wait for the cancel callback. Reuse storage
+only after these notifications settle and any rearmed work finishes.
+
+When *add()* queues a *.cancel* request it records *error.TooLate* for
+an already committed result, even inside an earlier callback in the same
+batch. The loop processes cancellation requests at the next tick and
+checks undecided requests again in case *submit()* committed more work.
+
 A successful cancellation prevents a pending operation from succeeding.
 An unsubmitted I/O request is dropped. A registered filter delivers
 *error.Canceled* once and is removed. A pending timer delivers *.cancel*

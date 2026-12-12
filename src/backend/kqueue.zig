@@ -287,17 +287,26 @@ pub const Loop = struct {
         }
     }
 
+    fn too_late(target: *const Completion) bool {
+        // A scheduled worker can write result concurrently.
+        if (target.flags.state == .active and
+            (target.flags.threadpool or target.op == .cancel)) return true;
+        return target.result != null;
+    }
+
     /// Process the cancellations queue. This doesn't call any callbacks
     /// or perform any syscalls. This just shuffles state around and sets
     /// things up for cancellation to occur.
     fn process_cancellations(self: *Loop) void {
         while (self.cancellations.pop()) |c| {
+            // A queued target may have dispatched since add(). Only revisit
+            // undecided requests, including ones followed by explicit submit().
+            if (c.result != null) {
+                self.completions.push(c);
+                continue;
+            }
             const target = c.op.cancel.c;
-            // A worker can be writing result concurrently. Once scheduled,
-            // neither worker jobs nor other cancel requests can be recalled.
-            const irrevocable = target.flags.state == .active and
-                (target.flags.threadpool or target.op == .cancel);
-            if (irrevocable or target.result != null) {
+            if (too_late(target)) {
                 c.result = .{ .cancel = error.TooLate };
                 self.completions.push(c);
                 continue;
@@ -886,6 +895,9 @@ pub const Loop = struct {
                 self.active += 1;
                 c.flags.state = .active;
 
+                // An earlier callback can cancel a later result in this batch.
+                // Preserve that decision even after dispatch clears the result.
+                if (too_late(c.op.cancel.c)) c.result = .{ .cancel = error.TooLate };
                 self.cancellations.push(c);
                 return false;
             },
@@ -1700,9 +1712,11 @@ pub const Operation = union(OperationType) {
 
     timer: Timer,
 
-    /// Cancellation is decided at the next tick. A result committed by
-    /// submit() belongs to the target callback, including any accepted fd.
-    /// In that case the cancel callback receives error.TooLate and the
+    /// Keep both completions and their buffers stable until both callbacks
+    /// settle, in either order. A result already queued at add() belongs
+    /// to the target callback, including any accepted fd. The loop checks
+    /// undecided requests again at the next tick before stopping the target.
+    /// For committed results the cancel callback receives error.TooLate and the
     /// target retains its normal rearm rights. Successful cancellation
     /// suppresses rearm even if the target returns .rearm.
     cancel: struct {
