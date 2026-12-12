@@ -3493,3 +3493,78 @@ test "kqueue: canceled_cannot_rearm" {
     try std.testing.expect(probe.failure == null);
     try CancelProbe.check_filter(&loop, fds[1]);
 }
+
+test "kqueue: queued_cancel_preserves_io from an earlier callback" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const first = try make_pipe();
+    defer xev_posix.close(first[0]);
+    defer xev_posix.close(first[1]);
+    const second = try make_pipe();
+    defer xev_posix.close(second[0]);
+    defer xev_posix.close(second[1]);
+
+    const Context = struct {
+        cancel: *Completion,
+        order: [3]u8 = @splat(0),
+        calls: usize = 0,
+        failure: ?anyerror = null,
+
+        fn record(ud: ?*anyopaque, event_loop: *Loop, c: *Completion, r: Result) CallbackAction {
+            const ctx: *@This() = @ptrCast(@alignCast(ud.?));
+            const index = ctx.calls;
+            ctx.calls += 1;
+            if (index >= ctx.order.len) return .disarm;
+            if (r == .cancel) {
+                ctx.order[index] = 'C';
+                r.cancel catch |err| {
+                    ctx.failure = err;
+                };
+                return .disarm;
+            }
+            const n = r.read catch return .disarm;
+            if (n != 1) return .disarm;
+            ctx.order[index] = c.op.read.buffer.slice[0];
+            if (ctx.order[index] == 'A') event_loop.add(ctx.cancel);
+            return .disarm;
+        }
+    };
+
+    var cancel: Completion = .{};
+    var ctx: Context = .{ .cancel = &cancel };
+    var buf: [2]u8 = undefined;
+    var a: Completion = .{
+        .op = .{ .read = .{ .fd = first[0], .buffer = .{ .slice = buf[0..1] } } },
+        .callback = Context.record,
+        .userdata = &ctx,
+    };
+    var b: Completion = .{
+        .op = .{ .read = .{ .fd = second[0], .buffer = .{ .slice = buf[1..2] } } },
+        .callback = Context.record,
+        .userdata = &ctx,
+    };
+    cancel = .{ .op = .{ .cancel = .{ .c = &b } }, .callback = Context.record, .userdata = &ctx };
+
+    // Separate submissions establish FIFO order independently of kevent ordering.
+    // Reuse the same storage only after both callbacks have settled.
+    for (0..2) |_| {
+        ctx = .{ .cancel = &cancel };
+        try std.testing.expectEqual(1, std.c.write(first[1], "A", 1));
+        loop.add(&a);
+        try loop.submit();
+        try std.testing.expect(a.result != null);
+        try std.testing.expectEqual(1, std.c.write(second[1], "B", 1));
+        loop.add(&b);
+        try loop.submit();
+        try std.testing.expect(b.result != null);
+
+        try loop.run(.no_wait);
+        try loop.run(.no_wait);
+        try std.testing.expectEqual(3, ctx.calls);
+        try std.testing.expectEqualStrings("ABC", &ctx.order);
+        try std.testing.expectEqual(@as(?anyerror, error.TooLate), ctx.failure);
+        try std.testing.expectEqual(0, loop.active);
+        try std.testing.expect(loop.done());
+        try std.testing.expect(b.state() == .dead and cancel.state() == .dead);
+    }
+}
