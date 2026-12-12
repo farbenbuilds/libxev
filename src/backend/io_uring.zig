@@ -673,6 +673,7 @@ pub const Completion = struct {
 
             .poll => .{
                 .poll = if (res >= 0) {} else switch (@as(posix.E, @enumFromInt(-res))) {
+                    .CANCELED => error.Canceled,
                     else => |errno| posix.unexpectedErrno(errno),
                 },
             },
@@ -1158,6 +1159,76 @@ test "io_uring: default completion" {
     // Completion should have been called and be dead.
     try testing.expect(c.state() == .dead);
     try testing.expect(timer_called);
+}
+
+/// Capture poll and cancel results independently of completion order.
+const PollCancellation = struct {
+    polls: usize = 0,
+    cancels: usize = 0,
+    poll_result: PollError!void = {},
+    cancel_result: CancelError!void = {},
+
+    fn on_poll(ud: ?*anyopaque, _: *Loop, _: *Completion, result: Result) CallbackAction {
+        const state: *PollCancellation = @ptrCast(@alignCast(ud.?));
+        state.polls += 1;
+        state.poll_result = result.poll;
+        return .disarm;
+    }
+
+    fn on_cancel(ud: ?*PollCancellation, _: *Loop, _: *Completion, result: CancelError!void) CallbackAction {
+        const state = ud.?;
+        state.cancels += 1;
+        state.cancel_result = result;
+        return .disarm;
+    }
+};
+
+test "io_uring_poll_ecanceled_is_typed" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    var state: PollCancellation = .{};
+    var poll: Completion = .{
+        .op = .{ .poll = .{ .fd = -1 } },
+        .userdata = &state,
+        .callback = PollCancellation.on_poll,
+    };
+    const canceled: i32 = @backingInt(posix.E.CANCELED);
+    try testing.expect(poll.invoke(&loop, -canceled) == .disarm);
+    try testing.expectEqual(1, state.polls);
+    try testing.expectError(error.Canceled, state.poll_result);
+}
+
+test "io_uring_poll_cancel_pending_timerfd" {
+    const testing = std.testing;
+    const Timerfd = @import("../linux/timerfd.zig").Timerfd;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var timer = try Timerfd.init(.MONOTONIC, .{});
+    defer timer.deinit();
+
+    var state: PollCancellation = .{};
+    var poll: Completion = .{
+        .op = .{ .poll = .{ .fd = timer.fd } },
+        .userdata = &state,
+        .callback = PollCancellation.on_poll,
+    };
+    loop.add(&poll);
+    try loop.run(.no_wait);
+    try testing.expect(poll.state() == .active);
+    try testing.expectEqual(0, state.polls);
+
+    var cancel: Completion = .{};
+    loop.cancel(&poll, &cancel, PollCancellation, &state, PollCancellation.on_cancel);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, state.polls);
+    try testing.expectEqual(1, state.cancels);
+    try testing.expectError(error.Canceled, state.poll_result);
+    try state.cancel_result;
+    try testing.expect(poll.state() == .dead);
+    try testing.expect(cancel.state() == .dead);
+    try testing.expectEqual(0, loop.active);
 }
 
 test "io_uring: timerfd" {
