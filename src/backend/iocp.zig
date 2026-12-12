@@ -2626,20 +2626,60 @@ const SocketProbe = struct {
         try std.testing.expectEqual(0, windows.ws2_32.getsockname(asSocket(fd), &address.any, &len));
     }
 
-    // Observe completion without taking its packet off the port.
-    fn wait_ready(c: *Completion) !void {
+    // Windows can defer updating OVERLAPPED until dequeue. Check the real
+    // packet on this isolated port and restore it once for loop dispatch.
+    fn check_and_repost(loop: *Loop, c: *Completion) !void {
+        const testing = std.testing;
+        var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+        const count = try windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 2000, false);
+        try testing.expectEqual(1, count);
+        const entry = entries[0];
+        try testing.expectEqual(0, entry.lpCompletionKey);
+        try testing.expectEqual(&c.overlapped, entry.lpOverlapped);
+
         var bytes: u32 = 0;
         var flags: u32 = 0;
-        for (0..2000) |_| {
-            if (windows.ws2_32.WSAGetOverlappedResult(asSocket(c.handle().?), &c.overlapped, &bytes, windows.FALSE, &flags) != windows.FALSE) return;
-            try std.testing.expectEqual(windows.ws2_32.WinsockError.WSA_IO_INCOMPLETE, windows.ws2_32.WSAGetLastError());
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        }
-        return error.Timeout;
+        const ok = windows.ws2_32.WSAGetOverlappedResult(asSocket(c.handle().?), &c.overlapped, &bytes, windows.FALSE, &flags);
+        try testing.expect(ok != windows.FALSE);
+        try testing.expectEqual(entry.dwNumberOfBytesTransferred, bytes);
+        try windows.PostQueuedCompletionStatus(loop.iocp_handle, entry.dwNumberOfBytesTransferred, entry.lpCompletionKey, entry.lpOverlapped);
+    }
+
+    fn cancel_completed(loop: *Loop, c: *Completion, probe: *SocketProbe, prior_calls: usize) !void {
+        const testing = std.testing;
+        try testing.expectEqual(.active, c.flags.state);
+        try testing.expect(c.result == null);
+        try testing.expectEqual(prior_calls, probe.calls);
+        try testing.expectEqual(1, loop.active);
+        var cancellation: SocketProbe = .{};
+        var cancel: Completion = .{
+            .op = .{ .cancel = .{ .c = c } },
+            .userdata = &cancellation,
+            .callback = SocketProbe.record,
+        };
+        loop.add(&cancel);
+        // Keep both completions live even if dispatch fails. Event signaling
+        // can precede packet delivery, so bound the wait for the original.
+        errdefer if (cancel.state() != .dead or c.state() != .dead) @panic("cancellation did not drain");
+        const deadline = windows.QueryPerformanceCounter() + 2 * windows.QueryPerformanceFrequency();
+        while (!loop.done() and windows.QueryPerformanceCounter() < deadline) try loop.run(.no_wait);
+        try testing.expectEqual(.dead, c.state());
+        try testing.expectEqual(.dead, cancel.state());
+        try testing.expectEqual(0, loop.active);
+        try testing.expectEqual(prior_calls + 1, probe.calls);
+        try testing.expectEqual(1, cancellation.calls);
+        try testing.expectError(error.NotFound, cancellation.result.cancel);
     }
 };
 
-fn test_completed_cancel(accept: bool) !void {
+const SendEvent = struct {
+    extern "ws2_32" fn WSACreateEvent() callconv(.winapi) ?windows.HANDLE;
+    extern "kernel32" fn WaitForSingleObject(handle: windows.HANDLE, timeout: u32) callconv(.winapi) u32;
+};
+
+const CompletedCase = enum { send, accept, send_original };
+
+fn test_completed_cancel(case: CompletedCase) !void {
     const testing = std.testing;
     var loop = try Loop.init(.{});
     defer loop.deinit();
@@ -2653,42 +2693,48 @@ fn test_completed_cancel(accept: bool) !void {
     try testing.expectEqual(0, windows.ws2_32.connect(asSocket(client), &address.any, @intCast(address.getOsSockLen())));
 
     var target: SocketProbe = .{};
-    var cancellation: SocketProbe = .{};
+    const event = switch (case) {
+        .send_original => SendEvent.WSACreateEvent() orelse return error.EventCreationFailed,
+        .send, .accept => null,
+    };
+    defer if (event) |handle| windows.CloseHandle(handle);
     var c: Completion = .{
-        .op = if (accept) .{ .accept = .{ .socket = listener } } else .{ .send = .{ .fd = client, .buffer = .{ .slice = "hello" } } },
+        .op = if (case == .accept) .{ .accept = .{ .socket = listener } } else .{ .send = .{ .fd = client, .buffer = .{ .slice = "hello" } } },
         .userdata = &target,
         .callback = SocketProbe.record,
     };
+    // A normal event handle leaves IOCP notification enabled. WSASend
+    // signals the event without requiring us to remove the original packet.
+    c.overlapped.hEvent = event;
     loop.add(&c);
+    errdefer if (c.state() != .dead) @panic("send or accept still in flight");
     try loop.submit();
-    try SocketProbe.wait_ready(&c);
-    try testing.expectEqual(0, target.calls);
-    var cancel: Completion = .{
-        .op = .{ .cancel = .{ .c = &c } },
-        .userdata = &cancellation,
-        .callback = SocketProbe.record,
-    };
-    loop.add(&cancel);
-    try loop.run(.until_done);
-    try testing.expectEqual(1, target.calls);
-    if (accept) {
-        iocpClose(try target.result.accept);
+    if (event) |handle| {
+        try testing.expectEqual(0, SendEvent.WaitForSingleObject(handle, 2000));
+    } else {
+        try SocketProbe.check_and_repost(&loop, &c);
+    }
+    const accepted = if (case == .accept) c.op.accept.internal_accept_socket else null;
+    try SocketProbe.cancel_completed(&loop, &c, &target, 0);
+    if (case == .accept) {
+        const socket = try target.result.accept;
+        defer iocpClose(socket);
+        try testing.expectEqual(accepted, socket);
     } else {
         try testing.expectEqual(5, try target.result.send);
     }
-    try testing.expectEqual(0, loop.active);
-    try testing.expectEqual(.dead, c.state());
-    try testing.expectEqual(.dead, cancel.state());
-    try testing.expectEqual(1, cancellation.calls);
-    try testing.expectError(error.NotFound, cancellation.result.cancel);
 }
 
 test "iocp: completed send cancellation" {
-    try test_completed_cancel(false);
+    try test_completed_cancel(.send);
 }
 
 test "iocp: completed backlog accept cancellation" {
-    try test_completed_cancel(true);
+    try test_completed_cancel(.accept);
+}
+
+test "iocp: completed send cancellation with original packet" {
+    try test_completed_cancel(.send_original);
 }
 
 test "iocp: queued and dead socket cancellation skip the kernel" {
@@ -2851,7 +2897,7 @@ test "iocp: connect cancellation after a prior submission error" {
         .callback = SocketProbe.record,
     };
     loop.add(&c);
-    try loop.run(.until_done);
+    try loop.run(.no_wait);
     try testing.expectEqual(1, probe.calls);
     try testing.expectError(error.Unexpected, probe.result.connect);
 
@@ -2859,16 +2905,10 @@ test "iocp: connect cancellation after a prior submission error" {
     defer iocpClose(client);
     c.op.connect.socket = client;
     loop.add(&c);
+    errdefer if (c.state() != .dead) @panic("connect still in flight");
     try loop.submit();
-    try testing.expect(c.result == null);
-    try SocketProbe.wait_ready(&c);
-    var cancellation: SocketProbe = .{};
-    var cancel: Completion = .{ .op = .{ .cancel = .{ .c = &c } }, .userdata = &cancellation, .callback = SocketProbe.record };
-    loop.add(&cancel);
-    try loop.run(.until_done);
-    try testing.expectEqual(1, cancellation.calls);
-    try testing.expectError(error.NotFound, cancellation.result.cancel);
-    try testing.expectEqual(2, probe.calls);
+    try SocketProbe.check_and_repost(&loop, &c);
+    try SocketProbe.cancel_completed(&loop, &c, &probe, 1);
     try probe.result.connect;
     try testing.expectEqual(0, loop.active);
 }
