@@ -706,13 +706,15 @@ pub const Loop = struct {
 
                 var flags: u32 = 0;
 
+                // Winsock overwrites the capacity with the sender length on each receive.
+                v.addr_size = @sizeOf(net.Address);
                 const result = windows.ws2_32.WSARecvFrom(
                     asSocket(v.fd),
                     @as([*]windows.WSABUF, @ptrCast(&v.wsa_buffer)),
                     1,
                     null,
                     &flags,
-                    &v.addr,
+                    &v.addr.any,
                     @as(*i32, @ptrCast(&v.addr_size)),
                     &completion.overlapped,
                     null,
@@ -1333,8 +1335,8 @@ pub const Operation = union(OperationType) {
     recvfrom: struct {
         fd: windows.HANDLE,
         buffer: ReadBuffer,
-        addr: posix.sockaddr = undefined,
-        addr_size: posix.socklen_t = @sizeOf(posix.sockaddr),
+        addr_size: posix.socklen_t = @sizeOf(net.Address),
+        addr: net.Address = undefined,
         wsa_buffer: windows.WSABUF = undefined,
     },
 

@@ -498,7 +498,7 @@ fn UDPSendtoIOCP(comptime xev: type) type {
                                 const s_inner: *State = @ptrCast(@alignCast(ud.?));
                                 // Empty datagrams still have a sender.
                                 const peer: std.Io.net.IpAddress = if (r.recvfrom) |_|
-                                    net.Address.initPosix(@alignCast(&c_inner.op.recvfrom.addr)).toIpAddress()
+                                    c_inner.op.recvfrom.addr.toIpAddress()
                                 else |_|
                                     .{ .ip4 = .unspecified(0) };
                                 return @call(.always_inline, cb, .{
@@ -591,11 +591,14 @@ fn UDPSendtoIOCP(comptime xev: type) type {
 
             cancels: usize = 0,
             cancel_result: xev.CancelError!void = undefined,
+            rearm_once: bool = false,
+            first_peer: std.Io.net.IpAddress = undefined,
+            first_result: xev.ReadError!usize = undefined,
 
             fn received(
                 userdata: ?*ReadProbe,
                 _: *xev.Loop,
-                _: *xev.Completion,
+                completion: *xev.Completion,
                 _: *State,
                 peer: std.Io.net.IpAddress,
                 _: Self,
@@ -606,7 +609,14 @@ fn UDPSendtoIOCP(comptime xev: type) type {
                 probe.reads += 1;
                 probe.result = result;
                 probe.peer = peer;
-                return .disarm;
+                if (!probe.rearm_once or probe.reads != 1) return .disarm;
+                probe.first_peer = peer;
+                probe.first_result = result;
+                _ = result catch return .disarm;
+                // A prior receive can leave a shorter length and stale peer.
+                completion.op.recvfrom.addr_size = @sizeOf(posix.sockaddr.in);
+                @memset(std.mem.asBytes(&completion.op.recvfrom.addr), 0xa5);
+                return .rearm;
             }
 
             fn canceled(userdata: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, result: xev.Result) xev.CallbackAction {
@@ -615,7 +625,70 @@ fn UDPSendtoIOCP(comptime xev: type) type {
                 probe.cancel_result = result.cancel;
                 return .disarm;
             }
+
+            fn local_address(socket: Self) !net.Address {
+                var addr: net.Address = undefined;
+                var len: i32 = @sizeOf(net.Address);
+                if (windows.ws2_32.getsockname(@ptrCast(socket.fd), &addr.any, &len) != 0) return error.GetSockNameFailed;
+                return addr;
+            }
+
+            fn datagrams(address: std.Io.net.IpAddress) !void {
+                const testing = std.testing;
+                var loop = try xev.Loop.init(.{});
+                defer loop.deinit();
+                const server = try Self.init(address);
+                defer assert(windows.ws2_32.closesocket(@ptrCast(server.fd)) == 0);
+                try server.bind(address);
+                const client = try Self.init(address);
+                defer assert(windows.ws2_32.closesocket(@ptrCast(client.fd)) == 0);
+                try client.bind(address);
+                const dest = try local_address(server);
+                const source = (try local_address(client)).toIpAddress();
+
+                var byte = [_]u8{0x42};
+                for (0..2) |len| {
+                    var buffers = [_]windows.WSABUF{.{ .buf = &byte, .len = @intCast(len) }};
+                    var sent: u32 = undefined;
+                    const rc = windows.ws2_32.WSASendTo(
+                        @ptrCast(client.fd),
+                        &buffers,
+                        1,
+                        &sent,
+                        0,
+                        &dest.any,
+                        @intCast(dest.getOsSockLen()),
+                        null,
+                        null,
+                    );
+                    if (rc != 0) return error.SendFailed;
+                    try testing.expectEqual(len, sent);
+                }
+
+                var probe: ReadProbe = .{ .rearm_once = true };
+                var target: xev.Completion = undefined;
+                var state: State = undefined;
+                var buf: [1]u8 = undefined;
+                server.read(&loop, &target, &state, .{ .slice = &buf }, ReadProbe, &probe, ReadProbe.received);
+                try loop.run(.until_done);
+                try testing.expect(probe.reads >= 1);
+                try testing.expectEqual(0, try probe.first_result);
+                try testing.expectEqual(source, probe.first_peer);
+                try testing.expectEqual(2, probe.reads);
+                try testing.expectEqual(1, try probe.result);
+                try testing.expectEqual(source, probe.peer);
+                try testing.expectEqual(byte, buf);
+                try testing.expect(target.state() == .dead);
+            }
         };
+
+        test "iocp_udp_ipv4_datagrams" {
+            try ReadProbe.datagrams(.{ .ip4 = .loopback(0) });
+        }
+
+        test "iocp_udp_ipv6_datagrams" {
+            try ReadProbe.datagrams(.{ .ip6 = .loopback(0) });
+        }
 
         test "iocp_udp_cancel_active_receive" {
             const testing = std.testing;
