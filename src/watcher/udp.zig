@@ -137,7 +137,7 @@ fn UDPSendto(comptime xev: type) type {
                                 else |_|
                                     false;
                                 const peer: std.Io.net.IpAddress = if (received)
-                                    net.Address.initPosix(@alignCast(&op.addr)).toIpAddress()
+                                    op.addr.toIpAddress()
                                 else
                                     .{ .ip4 = .unspecified(0) };
                                 return @call(.always_inline, cb, .{
@@ -225,6 +225,7 @@ fn UDPSendto(comptime xev: type) type {
 
         const ReadProbe = struct {
             reads: usize = 0,
+            rearm_once: bool = false,
             cancels: usize = 0,
             result: xev.ReadError!usize = undefined,
             peer: std.Io.net.IpAddress = undefined,
@@ -233,7 +234,7 @@ fn UDPSendto(comptime xev: type) type {
             fn received(
                 userdata: ?*ReadProbe,
                 _: *xev.Loop,
-                _: *xev.Completion,
+                completion: *xev.Completion,
                 _: *State,
                 peer: std.Io.net.IpAddress,
                 _: Self,
@@ -244,6 +245,12 @@ fn UDPSendto(comptime xev: type) type {
                 probe.reads += 1;
                 probe.result = result;
                 probe.peer = peer;
+                if (probe.rearm_once and probe.reads == 1) {
+                    // Simulate a previous receive returning a shorter address.
+                    completion.op.recvfrom.addr_size = @sizeOf(posix.sockaddr.in);
+                    @memset(std.mem.asBytes(&completion.op.recvfrom.addr), 0);
+                    return .rearm;
+                }
                 return .disarm;
             }
 
@@ -279,7 +286,7 @@ fn UDPSendto(comptime xev: type) type {
             var buf: [1]u8 = undefined;
             server.read(&loop, &target, &state, .{ .slice = &buf }, ReadProbe, &probe, ReadProbe.received);
             // No syscall will populate the peer. Make stale storage deterministic.
-            target.op.recvfrom.addr = std.mem.zeroes(posix.sockaddr);
+            target.op.recvfrom.addr = std.mem.zeroes(net.Address);
             try loop.submit();
             try testing.expectEqual(1, loop.active);
             try testing.expect(target.result == null);
@@ -303,6 +310,51 @@ fn UDPSendto(comptime xev: type) type {
             try testing.expect(cancel.state() == .dead);
         }
 
+        test "kqueue_udp_ipv6_datagram_preserves_peer" {
+            const testing = std.testing;
+            var loop = try xev.Loop.init(.{});
+            defer loop.deinit();
+            const address: std.Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+            const server = try Self.init(address);
+            defer xev_posix.close(server.fd);
+            try server.bind(address);
+            const client = try Self.init(address);
+            defer xev_posix.close(client.fd);
+            try client.bind(address);
+            const destination = try ReadProbe.local_address(server);
+            const source = (try ReadProbe.local_address(client)).toIpAddress();
+            try testing.expect(source.ip6.port != 0);
+            try testing.expectEqual(address.ip6.bytes, source.ip6.bytes);
+
+            var buf: [4]u8 = undefined;
+            for ([_]xev.ReadBuffer{ .{ .array = undefined }, .{ .slice = &buf } }) |buffer| {
+                var probe: ReadProbe = .{ .rearm_once = true };
+                var target: xev.Completion = undefined;
+                var state: State = undefined;
+                server.read(&loop, &target, &state, buffer, ReadProbe, &probe, ReadProbe.received);
+                for ([_][]const u8{ "peer", "next" }, 1..) |payload, count| {
+                    try loop.submit();
+                    try testing.expectEqual(payload.len, try xev_posix.sendto(client.fd, payload, 0, &destination.any, destination.getOsSockLen()));
+                    var pending = [_]posix.pollfd{.{ .fd = server.fd, .events = posix.POLL.IN, .revents = 0 }};
+                    try testing.expectEqual(1, try posix.poll(&pending, 5000));
+                    try testing.expect(pending[0].revents & posix.POLL.IN != 0);
+                    try loop.run(.no_wait);
+                    try testing.expectEqual(count, probe.reads);
+                    try testing.expectEqual(payload.len, try probe.result);
+                    try testing.expectEqual(source.ip6.bytes, probe.peer.ip6.bytes);
+                    try testing.expectEqual(source.ip6.port, probe.peer.ip6.port);
+                    const data = switch (target.op.recvfrom.buffer) {
+                        .slice => |slice| slice,
+                        .array => |*array| array[0..payload.len],
+                    };
+                    try testing.expectEqualStrings(payload, data);
+                }
+                try testing.expectEqual(@sizeOf(posix.sockaddr.in6), target.op.recvfrom.addr_size);
+                try testing.expectEqual(0, loop.active);
+                try testing.expect(target.state() == .dead);
+            }
+        }
+
         test "kqueue_udp_datagram_preserves_peer" {
             const testing = std.testing;
             var loop = try xev.Loop.init(.{});
@@ -322,7 +374,7 @@ fn UDPSendto(comptime xev: type) type {
             var state: State = undefined;
             server.read(&loop, &target, &state, .{ .slice = &.{} }, ReadProbe, &probe, ReadProbe.received);
             // Readiness leaves the address untouched. Seed a stale peer to detect accidental reuse.
-            target.op.recvfrom.addr = source.any;
+            target.op.recvfrom.addr = source;
             try loop.submit();
             try testing.expectEqual(4, try xev_posix.sendto(client.fd, "peer", 0, &destination.any, destination.getOsSockLen()));
             var pending = [_]posix.pollfd{.{ .fd = server.fd, .events = posix.POLL.IN, .revents = 0 }};
