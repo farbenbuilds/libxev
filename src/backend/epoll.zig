@@ -112,6 +112,7 @@ pub const Loop = struct {
 
     /// Cached time
     cached_now: posix.timespec,
+    manual_clock: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     /// Some internal fields we can pack for better space.
     flags: packed struct {
@@ -238,6 +239,7 @@ pub const Loop = struct {
 
     /// Update the cached time.
     pub fn update_now(self: *Loop) void {
+        if (builtin.is_test and self.manual_clock) return;
         var ts: std.os.linux.timespec = undefined;
         const rc = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
         if (linux.errno(rc) == .SUCCESS) {
@@ -2126,9 +2128,8 @@ test "epoll: timer_carries_second callback" {
     var loop = try Loop.init(.{});
     defer loop.deinit();
 
-    // Anchor the cached clock to the final half millisecond of this second.
-    loop.update_now();
-    loop.cached_now.nsec = 999_500_000;
+    loop.manual_clock = true;
+    loop.cached_now = .{ .sec = 4, .nsec = 999_500_000 };
     const start = loop.now();
     var fired: i64 = -1;
     var completion: Completion = undefined;
@@ -2139,7 +2140,12 @@ test "epoll: timer_carries_second callback" {
             return .disarm;
         }
     }).callback);
-    try loop.run(.until_done);
+    try std.testing.expectEqual(5, completion.op.timer.next.sec);
+    try std.testing.expectEqual(500_000, completion.op.timer.next.nsec);
+    try loop.run(.no_wait);
+    try std.testing.expectEqual(-1, fired);
+    loop.cached_now = .{ .sec = 5, .nsec = 500_001 };
+    try loop.run(.no_wait);
     try std.testing.expect(fired >= start + 1);
     try std.testing.expect(fired <= start + 1 + 50);
 }
