@@ -337,6 +337,13 @@ and epoll test suite.
 
 ## Downstream Windows compatibility
 
+Recompile Zig consumers that use the raw IOCP `recvfrom` operation. Use
+`addr.any` for the peer's generic `sockaddr`. On `x86_64-windows-gnu`, the
+nested `recvfrom` payload grew from 88 to 96 bytes to fit IPv6 peers.
+Update any fixed-size copies of that payload. The enclosing `Operation`
+and `Completion` remain 152 and 272 bytes respectively. The UDP callback
+API and opaque C completion storage are unchanged.
+
 IOCP cancellation can return `error.NotFound` when the kernel no longer
 has a matching request. Drain the target callback before reusing its
 storage. The original completion still owns its result.
