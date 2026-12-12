@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const linux = std.os.linux;
 const posix = std.posix;
+const timer_deadline = @import("timer_deadline.zig");
 const xev_posix = @import("../posix.zig");
 const net = xev_posix.net;
 const queue = @import("../queue.zig");
@@ -309,27 +310,7 @@ pub const Loop = struct {
     }
 
     fn timer_next(self: *Loop, next_ms: u64) posix.timespec {
-        // Get the timestamp of the absolute time that we'll execute this timer.
-        // There are lots of failure scenarios here in math. If we see any
-        // of them we just use the maximum value.
-        const max: posix.timespec = .{
-            .sec = std.math.maxInt(isize),
-            .nsec = std.math.maxInt(isize),
-        };
-
-        const next_s = std.math.cast(isize, next_ms / std.time.ms_per_s) orelse
-            return max;
-        const next_ns = std.math.cast(
-            isize,
-            (next_ms % std.time.ms_per_s) * std.time.ns_per_ms,
-        ) orelse return max;
-
-        return .{
-            .sec = std.math.add(isize, self.cached_now.sec, next_s) catch
-                return max,
-            .nsec = std.math.add(isize, self.cached_now.nsec, next_ns) catch
-                return max,
-        };
+        return timer_deadline.after_ms(self.cached_now, next_ms);
     }
 
     /// Tick through the event loop once, waiting for at least "wait" completions
@@ -2131,4 +2112,34 @@ test "epoll: canceling a completed operation" {
     try loop.run(.until_done);
     try testing.expect(called);
     try testing.expect(trigger.? == .expiration);
+}
+
+test "epoll: timer_carries_second" {
+    var loop: Loop = undefined;
+    loop.cached_now = .{ .sec = 4, .nsec = 999_500_000 };
+    const deadline = loop.timer_next(1002);
+    try std.testing.expectEqual(6, deadline.sec);
+    try std.testing.expectEqual(1_500_000, deadline.nsec);
+}
+
+test "epoll: timer_carries_second callback" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    // Anchor the cached clock to the final half millisecond of this second.
+    loop.update_now();
+    loop.cached_now.nsec = 999_500_000;
+    const start = loop.now();
+    var fired: i64 = -1;
+    var completion: Completion = undefined;
+    loop.timer(&completion, 1, &fired, (struct {
+        fn callback(data: ?*anyopaque, current: *Loop, _: *Completion, result: Result) CallbackAction {
+            const timestamp: *i64 = @ptrCast(@alignCast(data.?));
+            if ((result.timer catch return .disarm) == .expiration) timestamp.* = current.now();
+            return .disarm;
+        }
+    }).callback);
+    try loop.run(.until_done);
+    try std.testing.expect(fired >= start + 1);
+    try std.testing.expect(fired <= start + 1 + 50);
 }

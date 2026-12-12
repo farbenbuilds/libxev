@@ -2430,3 +2430,9 @@ test "iocp: accept cancellation" {
     try testing.expect(server_conn_result == .accept);
     try testing.expectError(error.Canceled, server_conn_result.accept);
 }
+
+test "iocp: timer_carries_second" {
+    var loop: Loop = undefined;
+    loop.cached_now = 4_999_500_000;
+    try std.testing.expectEqual(6_001_500_000, loop.timer_next(1002));
+}

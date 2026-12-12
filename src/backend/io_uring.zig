@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const linux = std.os.linux;
 const posix = std.posix;
+const timer_deadline = @import("timer_deadline.zig");
 const net = @import("../posix.zig").net;
 const xev_posix = @import("../posix.zig");
 const queue = @import("../queue.zig");
@@ -324,29 +325,9 @@ pub const Loop = struct {
     }
 
     fn timer_next(self: *Loop, next_ms: u64) linux.kernel_timespec {
-        // Get the timestamp of the absolute time that we'll execute this timer.
-        // There are lots of failure scenarios here in math. If we see any
-        // of them we just use the maximum value.
-        const max: linux.kernel_timespec = .{
-            .sec = std.math.maxInt(isize),
-            .nsec = std.math.maxInt(isize),
-        };
-
-        const next_s = std.math.cast(isize, next_ms / std.time.ms_per_s) orelse
-            return max;
-        const next_ns = std.math.cast(
-            isize,
-            (next_ms % std.time.ms_per_s) * std.time.ns_per_ms,
-        ) orelse return max;
-
         if (self.flags.now_outdated) self.update_now();
-
-        return .{
-            .sec = std.math.add(isize, self.cached_now.sec, next_s) catch
-                return max,
-            .nsec = std.math.add(isize, self.cached_now.nsec, next_ns) catch
-                return max,
-        };
+        const deadline = timer_deadline.after_ms(self.cached_now, next_ms);
+        return .{ .sec = deadline.sec, .nsec = deadline.nsec };
     }
 
     /// Add a completion to the loop. This does NOT start the operation!
@@ -1789,4 +1770,13 @@ test "io_uring: socket read cancellation" {
     try loop.run(.until_done);
     try testing.expectEqual(OperationType.read, @as(OperationType, read_result));
     try testing.expectError(error.Canceled, read_result.read);
+}
+
+test "io_uring: timer_carries_second" {
+    var loop: Loop = undefined;
+    loop.flags = .{ .now_outdated = false };
+    loop.cached_now = .{ .sec = 4, .nsec = 999_500_000 };
+    const deadline = loop.timer_next(1002);
+    try std.testing.expectEqual(6, deadline.sec);
+    try std.testing.expectEqual(1_500_000, deadline.nsec);
 }
