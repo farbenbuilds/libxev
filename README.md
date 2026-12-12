@@ -348,9 +348,18 @@ that previously accepted only `error{Unexpected}`. The C timer callback
 still receives zero or a nonzero error code. Its signature and the opaque
 storage sizes are unchanged.
 
-Windows TCP connect now submits ConnectEx to the loop. Keep the completion
-at a stable address and the socket open through its callback, including
-after requesting cancellation. Windows `ConnectError` and the dynamic
+Windows TCP connect requires a fresh socket for each attempt. You may
+bind it locally first. Let connect associate it with the completion port.
+Windows can report the same error for repeat associations with the same
+port and with another port. A failed association returns `error.Unexpected`
+before ConnectEx runs. Keep subsequent I/O on the owning loop.
+
+Keep the completion at a stable address and the socket open through its
+callback. After requesting cancellation, wait for both callbacks. Drain
+all operations before stopping or deinitializing the loop. The kernel can
+still access pending OVERLAPPED storage after the port closes.
+
+Windows `ConnectError` and the dynamic
 alias now include `ConnectionRefused` and `TimedOut`. Include both in
 exhaustive switches and use `ConnectError!void` in Zig callbacks.
 A loop timer expires independently of a Winsock timeout. The C API has

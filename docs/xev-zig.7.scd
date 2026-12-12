@@ -154,8 +154,17 @@ memory that loop is occupying until `deinit` completes.
 *xev.Completion.* This can be copied and moved until the completion is
 added to a loop. A completion is often added to a loop with any function
 call on a high-level abstraction that takes a completion pointer as a function
-argument such as `xev.Timer.run`. The completion memory can be reclaimed
-only when the callback associated with it is fired or the loop is deinitialized.
+argument such as `xev.Timer.run`. Reclaim the completion from its callback
+only when returning `.disarm`.
+
+On Windows, drain all operations before stopping or deinitializing the
+loop. Wait for both the cancellation callback and the target callback.
+Closing the completion port can leave the kernel using the completion's
+OVERLAPPED storage.
+
+Windows TCP connect requires a fresh socket without a completion port
+association. A local bind is allowed. Use the same loop for subsequent
+I/O on that socket and a new socket for each connection attempt.
 
 # SUGGEST A TOPIC
 

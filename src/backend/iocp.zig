@@ -94,8 +94,8 @@ pub const Loop = struct {
         return res;
     }
 
-    /// Deinitialize the loop, this closes the handle to the Completion Port. Any events that were
-    /// unprocessed are lost -- their callbacks will never be called.
+    /// Drain all operations before closing the port. The kernel may still
+    /// access an outstanding completion's OVERLAPPED after the port closes.
     pub fn deinit(self: *Loop) void {
         windows.CloseHandle(self.iocp_handle);
     }
@@ -557,8 +557,7 @@ pub const Loop = struct {
 
             .connect => |*v| action: {
                 completion.reset();
-                self.associate_fd(v.socket) catch break :action .{ .result = .{ .connect = error.Unexpected } };
-                start_connect(asSocket(v.socket), &v.addr, &completion.overlapped) catch |err|
+                start_connect(self.iocp_handle, asSocket(v.socket), &v.addr, &completion.overlapped) catch |err|
                     break :action .{ .result = .{ .connect = err } };
                 // Immediate success also posts a completion packet.
                 break :action .{ .submitted = {} };
@@ -888,8 +887,23 @@ fn connect_error(err: windows.ws2_32.WinsockError) ConnectError {
     };
 }
 
-fn start_connect(sock: windows.ws2_32.SOCKET, addr: *const net.Address, overlapped: *windows.OVERLAPPED) ConnectError!void {
+fn start_connect(
+    port: windows.HANDLE,
+    sock: windows.ws2_32.SOCKET,
+    addr: *const net.Address,
+    overlapped: *windows.OVERLAPPED,
+) ConnectError!void {
     const ws = windows.ws2_32;
+    // A repeated association can fail identically for this port or a
+    // different one. Connect must establish ownership before issuing I/O.
+    if (sock == asSocket(windows.INVALID_HANDLE_VALUE)) return error.Unexpected;
+    const owner = windows.kernel32.CreateIoCompletionPort(sock, port, 0, 0) orelse {
+        const err = windows.kernel32.GetLastError();
+        if (err == .INVALID_PARAMETER) return error.Unexpected;
+        return windows.unexpectedError(err);
+    };
+    if (owner != port) return error.Unexpected;
+
     // ConnectEx requires a bound socket. Preserve the caller's local endpoint.
     var local: net.Address = undefined;
     var len: i32 = @sizeOf(net.Address);
@@ -1331,6 +1345,7 @@ pub const Operation = union(OperationType) {
         fd: windows.HANDLE,
     },
 
+    /// Use a fresh socket with no prior completion port association.
     connect: struct {
         socket: windows.HANDLE,
         addr: net.Address,
@@ -2856,4 +2871,47 @@ test "iocp: connect cancellation after a prior submission error" {
     try testing.expectEqual(2, probe.calls);
     try probe.result.connect;
     try testing.expectEqual(0, loop.active);
+}
+
+test "iocp: connect rejects a socket owned by another loop before submission" {
+    const testing = std.testing;
+    var owner = try Loop.init(.{});
+    defer owner.deinit();
+    var other = try Loop.init(.{});
+    defer other.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    try owner.associate_fd(client);
+
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = client, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    other.add(&c);
+    try other.submit();
+    try testing.expectEqual(0, probe.calls);
+    if (c.result == null) {
+        // Bound the regression path and consume the stray packet without
+        // dispatching it against the owner's zero active count.
+        var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+        try testing.expectEqual(1, try windows.GetQueuedCompletionStatusEx(owner.iocp_handle, &entries, 2000, false));
+        try testing.expectEqual(&c.overlapped, entries[0].lpOverlapped);
+        try testing.expectEqual(1, other.active);
+        return error.ConnectDeliveredToWrongLoop;
+    }
+    try other.run(.no_wait);
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectError(error.Unexpected, probe.result.connect);
+    try testing.expectEqual(.dead, c.state());
+    try testing.expect(other.done());
+    try testing.expect(owner.done());
+    var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+    try testing.expectError(error.Timeout, windows.GetQueuedCompletionStatusEx(owner.iocp_handle, &entries, 0, false));
 }

@@ -183,9 +183,10 @@ A completion is dead only in the following scenarios:
   was "disarm." The completion memory is safe to free _during the callback_,
   in this case, too.
 
-- The event loop that a completion was added to has been deinitialized.
-  Even if the completion never fired, all system resources registered by
-  libxev for the completion are no longer in use.
+On Windows, drain all outstanding operations before stopping or
+deinitializing the event loop. Closing the completion port can leave
+the kernel using a completion's OVERLAPPED storage. After requesting
+cancellation, wait for both the cancellation and target callbacks.
 
 ## CALLBACKS
 
@@ -222,10 +223,9 @@ Some callback tips for common behaviors:
   you can reuse the same completion now to begin writing data. The "loop"
   parameter is specifically provided to make this easy.
 
-- You can free the memory associated with a completion from the callback
-  if you no longer intend to use it. In fact, its unsafe to free memory
-  for an active completion except after the callback is fired (or the
-  event loop is deinitialized).
+- You can free the completion from its callback if you return "disarm"
+  and no other outstanding operation references that memory. Keep the
+  storage alive across every "rearm".
 
 # EXAMPLE (C)
 
