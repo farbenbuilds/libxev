@@ -186,7 +186,9 @@ A completion is dead only in the following scenarios:
 On Windows, drain all outstanding operations before stopping or
 deinitializing the event loop. Closing the completion port can leave
 the kernel using a completion's OVERLAPPED storage. After requesting
-cancellation, wait for both the cancellation and target callbacks.
+cancellation, wait for every callback still due, including the target
+callback for submitted I/O. If cancellation suppresses the target before
+submission, wait for the cancellation callback alone.
 
 ## CALLBACKS
 

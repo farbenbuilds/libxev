@@ -158,9 +158,11 @@ argument such as `xev.Timer.run`. Reclaim the completion from its callback
 only when returning `.disarm`.
 
 On Windows, drain all operations before stopping or deinitializing the
-loop. Wait for both the cancellation callback and the target callback.
-Closing the completion port can leave the kernel using the completion's
-OVERLAPPED storage.
+loop. Closing the completion port can leave the kernel using the
+completion's OVERLAPPED storage. After requesting cancellation, wait for
+every callback still due, including the target callback for submitted
+I/O. If cancellation suppresses the target before submission, wait for
+the cancellation callback alone.
 
 Windows TCP connect requires a fresh socket without a completion port
 association. A local bind is allowed. Use the same loop for subsequent

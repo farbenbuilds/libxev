@@ -354,10 +354,13 @@ Windows can report the same error for repeat associations with the same
 port and with another port. A failed association returns `error.Unexpected`
 before ConnectEx runs. Keep subsequent I/O on the owning loop.
 
-Keep the completion at a stable address and the socket open through its
-callback. After requesting cancellation, wait for both callbacks. Drain
-all operations before stopping or deinitializing the loop. The kernel can
-still access pending OVERLAPPED storage after the port closes.
+Keep the completion at a stable address and the socket open until every
+callback still due has returned. If you cancel a submitted connect, wait
+for both the cancellation and target callbacks. If cancellation suppresses
+a queued connect before submission, wait for the cancellation callback alone.
+
+Drain all operations before stopping or deinitializing the loop. The
+kernel can still access pending OVERLAPPED storage after the port closes.
 
 Windows `ConnectError` and the dynamic
 alias now include `ConnectionRefused` and `TimedOut`. Include both in
