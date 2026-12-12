@@ -2382,16 +2382,25 @@ test "kqueue_read_preserves_error_mappings" {
 }
 
 test "kqueue_read_maps_peer_reset" {
-    try check_peer_close(.reset, error.ConnectionResetByPeer);
+    try check_peer_close(.reset, .before_submit, error.ConnectionResetByPeer);
 }
 
 test "kqueue_read_maps_fin_to_eof" {
-    try check_peer_close(.fin, error.EOF);
+    try check_peer_close(.fin, .before_submit, error.EOF);
+}
+
+test "kqueue_read_pending_peer_reset" {
+    try check_peer_close(.reset, .pending, error.ConnectionResetByPeer);
+}
+
+test "kqueue_read_pending_fin_to_eof" {
+    try check_peer_close(.fin, .pending, error.EOF);
 }
 
 const PeerClose = enum { reset, fin };
+const CloseTiming = enum { before_submit, pending };
 
-fn check_peer_close(mode: PeerClose, expected: anyerror) !void {
+fn check_peer_close(mode: PeerClose, timing: CloseTiming, expected: anyerror) !void {
     const testing = std.testing;
     const Probe = struct {
         calls: usize = 0,
@@ -2415,6 +2424,9 @@ fn check_peer_close(mode: PeerClose, expected: anyerror) !void {
     var len = address.getOsSockLen();
     try xev_posix.getsockname(listener, &address.any, &len);
 
+    var probe: Probe = .{};
+    var buf: [1]u8 = undefined;
+    var completion: Completion = .{};
     const server = connected: {
         const client = try xev_posix.socket(address.any.family, posix.SOCK.STREAM, 0);
         defer xev_posix.close(client);
@@ -2423,21 +2435,30 @@ fn check_peer_close(mode: PeerClose, expected: anyerror) !void {
             const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
             try posix.setsockopt(client, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&linger));
         }
-        break :connected try xev_posix.accept(listener, &address.any, &len, 0);
+        const fd = try xev_posix.accept(listener, &address.any, &len, 0);
+        errdefer xev_posix.close(fd);
+        completion = .{
+            .op = .{ .recv = .{ .fd = fd, .buffer = .{ .slice = &buf } } },
+            .userdata = &probe,
+            .callback = Probe.record,
+        };
+        if (timing == .pending) {
+            loop.add(&completion);
+            try loop.submit();
+            try testing.expect(completion.flags.state == .active);
+            try testing.expect(completion.result == null);
+            try testing.expectEqual(1, loop.active);
+            try testing.expectEqual(0, probe.calls);
+        }
+        break :connected fd;
     };
     defer xev_posix.close(server);
 
-    var probe: Probe = .{};
-    var buf: [1]u8 = undefined;
-    var completion: Completion = .{
-        .op = .{ .recv = .{ .fd = server, .buffer = .{ .slice = &buf } } },
-        .userdata = &probe,
-        .callback = Probe.record,
-    };
-    loop.add(&completion);
+    if (timing == .before_submit) loop.add(&completion);
     try loop.run(.until_done);
     try loop.run(.no_wait);
     try testing.expect(loop.done());
+    try testing.expect(completion.state() == .dead);
     try testing.expectEqual(@as(usize, 1), probe.calls);
     try testing.expectError(expected, probe.result);
 }
