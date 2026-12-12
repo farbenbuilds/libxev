@@ -3558,6 +3558,12 @@ test "kqueue: queued_cancel_preserves_io accept" {
     const client = try xev_posix.socket(addr.any.family, posix.SOCK.STREAM, 0);
     defer xev_posix.close(client);
     try xev_posix.connect(client, &addr.any, len);
+
+    // connect() can return before the listener is readable to zero-timeout submit().
+    var pending = [_]posix.pollfd{.{ .fd = listener, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(1, try posix.poll(&pending, 5000));
+    try std.testing.expect(pending[0].revents & posix.POLL.IN != 0);
+
     var accept: Completion = .{ .op = .{ .accept = .{ .socket = listener } } };
     var probe: CancelProbe = .{};
     try CancelProbe.exercise(&loop, &accept, &probe, true);
