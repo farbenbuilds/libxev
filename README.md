@@ -347,3 +347,11 @@ Update exhaustive switches and use the exported error sets for callbacks
 that previously accepted only `error{Unexpected}`. The C timer callback
 still receives zero or a nonzero error code. Its signature and the opaque
 storage sizes are unchanged.
+
+Windows TCP connect now submits ConnectEx to the loop. Keep the completion
+at a stable address and the socket open through its callback, including
+after requesting cancellation. Windows `ConnectError` and the dynamic
+alias now include `ConnectionRefused` and `TimedOut`. Include both in
+exhaustive switches and use `ConnectError!void` in Zig callbacks.
+A loop timer expires independently of a Winsock timeout. The C API has
+no TCP connect callback.

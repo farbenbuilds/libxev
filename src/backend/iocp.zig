@@ -556,14 +556,12 @@ pub const Loop = struct {
             .close => |v| .{ .result = .{ .close = windows.CloseHandle(v.fd) } },
 
             .connect => |*v| action: {
-                const result = windows.ws2_32.connect(asSocket(v.socket), &v.addr.any, @as(i32, @intCast(v.addr.getOsSockLen())));
-                if (result != 0) {
-                    const err = windows.ws2_32.WSAGetLastError();
-                    break :action switch (err) {
-                        else => .{ .result = .{ .connect = windows.unexpectedWSAError(err) } },
-                    };
-                }
-                break :action .{ .result = .{ .connect = {} } };
+                completion.reset();
+                self.associate_fd(v.socket) catch break :action .{ .result = .{ .connect = error.Unexpected } };
+                start_connect(asSocket(v.socket), &v.addr, &completion.overlapped) catch |err|
+                    break :action .{ .result = .{ .connect = err } };
+                // Immediate success also posts a completion packet.
+                break :action .{ .submitted = {} };
             },
 
             .read => |*v| action: {
@@ -836,7 +834,7 @@ pub const Loop = struct {
                 // active count.
             },
 
-            .accept, .read, .pread, .write, .pwrite, .recv, .send, .sendto, .recvfrom => {
+            .accept, .connect, .read, .pread, .write, .pwrite, .recv, .send, .sendto, .recvfrom => {
                 if (completion.flags.state != .active) return;
                 if (windows.kernel32.CancelIoEx(completion.handle().?, &completion.overlapped) != windows.FALSE) return;
                 cancel_result.?.* = switch (windows.kernel32.GetLastError()) {
@@ -879,6 +877,60 @@ pub const Loop = struct {
 /// Convenience to convert from windows.HANDLE to windows.ws2_32.SOCKET (which are the same thing).
 inline fn asSocket(h: windows.HANDLE) windows.ws2_32.SOCKET {
     return @as(windows.ws2_32.SOCKET, @ptrCast(h));
+}
+
+fn connect_error(err: windows.ws2_32.WinsockError) ConnectError {
+    return switch (err) {
+        .WSAECONNREFUSED => error.ConnectionRefused,
+        .WSAETIMEDOUT => error.TimedOut,
+        .WSA_OPERATION_ABORTED => error.Canceled,
+        else => windows.unexpectedWSAError(err),
+    };
+}
+
+fn start_connect(sock: windows.ws2_32.SOCKET, addr: *const net.Address, overlapped: *windows.OVERLAPPED) ConnectError!void {
+    const ws = windows.ws2_32;
+    // ConnectEx requires a bound socket. Preserve the caller's local endpoint.
+    var local: net.Address = undefined;
+    var len: i32 = @sizeOf(net.Address);
+    if (ws.getsockname(sock, &local.any, &len) != 0) {
+        const err = ws.WSAGetLastError();
+        if (err != .WSAEINVAL) return connect_error(err);
+        local = std.mem.zeroes(net.Address);
+        local.any.family = addr.any.family;
+        if (ws.bind(sock, &local.any, @intCast(local.getOsSockLen())) != 0)
+            return connect_error(ws.WSAGetLastError());
+    }
+
+    // Extension pointers belong to the socket provider.
+    var connect_ex: ws.ConnectEx = undefined;
+    var bytes: u32 = 0;
+    if (ws.WSAIoctl(
+        sock,
+        ws.SIO_GET_EXTENSION_FUNCTION_POINTER,
+        &ws.WSAID_CONNECTEX,
+        @sizeOf(std.os.windows.GUID),
+        @ptrCast(&connect_ex),
+        @sizeOf(ws.ConnectEx),
+        &bytes,
+        null,
+        null,
+    ) != 0) return connect_error(ws.WSAGetLastError());
+    if (bytes != @sizeOf(ws.ConnectEx)) return error.Unexpected;
+
+    if (connect_ex(sock, &addr.any, @intCast(addr.getOsSockLen()), null, 0, null, overlapped) != windows.FALSE) return;
+    const err = ws.WSAGetLastError();
+    if (err != .WSA_IO_PENDING) return connect_error(err);
+}
+
+fn finish_connect(sock: windows.ws2_32.SOCKET, overlapped: *windows.OVERLAPPED) ConnectError!void {
+    const ws = windows.ws2_32;
+    var bytes: u32 = 0;
+    var flags: u32 = 0;
+    if (ws.WSAGetOverlappedResult(sock, overlapped, &bytes, windows.FALSE, &flags) == windows.FALSE)
+        return connect_error(ws.WSAGetLastError());
+    if (ws.setsockopt(sock, ws.SOL.SOCKET, ws.SO.UPDATE_CONNECT_CONTEXT, "", 0) != 0)
+        return connect_error(ws.WSAGetLastError());
 }
 
 fn iocpShutdown(sock: windows.ws2_32.SOCKET, how: ShutdownHow) ShutdownError!void {
@@ -992,7 +1044,7 @@ pub const Completion = struct {
     /// Returns a handle for the current operation if it makes sense.
     fn handle(self: Completion) ?windows.HANDLE {
         return switch (self.op) {
-            inline .accept => |*v| v.socket,
+            inline .accept, .connect => |*v| v.socket,
             inline .read, .pread, .write, .pwrite, .recv, .send, .recvfrom, .sendto => |*v| v.fd,
             else => null,
         };
@@ -1002,10 +1054,12 @@ pub const Completion = struct {
     /// operation for the completion.
     pub fn perform(self: *Completion) Result {
         return switch (self.op) {
-            .noop, .close, .connect, .shutdown, .timer, .cancel => {
+            .noop, .close, .shutdown, .timer, .cancel => {
                 std.log.warn("perform op={s}", .{@tagName(self.op)});
                 unreachable;
             },
+
+            .connect => |v| .{ .connect = finish_connect(asSocket(v.socket), &self.overlapped) },
 
             .accept => |*v| {
                 var bytes_transferred: u32 = 0;
@@ -1398,6 +1452,8 @@ pub const CloseError = error{
 };
 
 pub const ConnectError = error{
+    ConnectionRefused,
+    TimedOut,
     Canceled,
     Unexpected,
 };
@@ -2644,4 +2700,160 @@ test "iocp: queued and dead socket cancellation skip the kernel" {
         try std.testing.expectEqual(.dead, c.state());
         try std.testing.expectEqual(0, target.calls);
     }
+}
+
+fn test_connect_slot(ipv6: bool) !void {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const local = if (ipv6) try net.Address.parseIp6("::1", 0) else try net.Address.parseIp4("127.0.0.1", 0);
+    var address = local;
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 4);
+
+    var probe: SocketProbe = .{};
+    var c: Completion = .{ .userdata = &probe, .callback = SocketProbe.record };
+    for (0..2) |i| {
+        const client = try SocketProbe.socket(address.any.family);
+        defer iocpClose(client);
+        var bound = local;
+        if (i == 1) try SocketProbe.bind(client, &bound);
+        c.op = .{ .connect = .{ .socket = client, .addr = address } };
+        loop.add(&c);
+        try loop.submit();
+        try testing.expectEqual(i, probe.calls);
+        try testing.expect(c.result == null);
+        try testing.expectEqual(.active, c.flags.state);
+        try testing.expectEqual(1, loop.active);
+        try loop.run(.until_done);
+        try testing.expectEqual(i + 1, probe.calls);
+        try probe.result.connect;
+        try testing.expectEqual(.dead, c.state());
+        var actual: net.Address = undefined;
+        var len: i32 = @sizeOf(net.Address);
+        try testing.expectEqual(0, windows.ws2_32.getsockname(asSocket(client), &actual.any, &len));
+        if (i == 1) try testing.expectEqual(bound.in.port, actual.in.port);
+        var seconds: u32 = undefined;
+        len = @sizeOf(u32);
+        try testing.expectEqual(0, windows.ws2_32.getsockopt(asSocket(client), windows.ws2_32.SOL.SOCKET, windows.ws2_32.SO.CONNECT_TIME, @ptrCast(&seconds), &len));
+        try testing.expect(seconds != std.math.maxInt(u32));
+    }
+}
+
+test "iocp: connect IPv4 submit and prebound reuse" {
+    try test_connect_slot(false);
+}
+
+test "iocp: connect IPv6 submit and prebound reuse" {
+    try test_connect_slot(true);
+}
+
+test "iocp: connect refusal beats a live deadline" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const reserved = try SocketProbe.socket(address.any.family);
+    defer iocpClose(reserved);
+    try SocketProbe.bind(reserved, &address);
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = client, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    var deadline: Completion = .{};
+    var timer: SocketProbe = .{};
+    loop.timer(&deadline, 10000, &timer, SocketProbe.record);
+    loop.add(&c);
+    try loop.run(.once);
+    try testing.expectEqual(0, timer.calls);
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectError(error.ConnectionRefused, probe.result.connect);
+    var cancel: Completion = .{ .op = .{ .cancel = .{ .c = &deadline } } };
+    loop.add(&cancel);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, timer.calls);
+    try testing.expectEqual(.cancel, try timer.result.timer);
+}
+
+test "iocp: connect deadline expires before port dispatch and cancellation drains" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = client, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    var timer: SocketProbe = .{};
+    var deadline: Completion = .{};
+    loop.timer(&deadline, 1, &timer, SocketProbe.record);
+    loop.add(&c);
+    try loop.submit();
+    try std.Io.sleep(testing.io, .fromMilliseconds(5), .awake);
+    try loop.run(.once);
+    try testing.expectEqual(1, timer.calls);
+    try testing.expectEqual(.expiration, try timer.result.timer);
+    try testing.expectEqual(0, probe.calls);
+    var cancellation: SocketProbe = .{};
+    var cancel: Completion = .{ .op = .{ .cancel = .{ .c = &c } }, .userdata = &cancellation, .callback = SocketProbe.record };
+    loop.add(&cancel);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, cancellation.calls);
+    try testing.expectEqual(1, probe.calls);
+    cancellation.result.cancel catch |err| try testing.expectEqual(error.NotFound, err);
+    probe.result.connect catch |err| try testing.expectEqual(error.Canceled, err);
+    try testing.expectEqual(0, loop.active);
+}
+
+test "iocp: connect cancellation after a prior submission error" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = windows.INVALID_HANDLE_VALUE, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    loop.add(&c);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectError(error.Unexpected, probe.result.connect);
+
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    c.op.connect.socket = client;
+    loop.add(&c);
+    try loop.submit();
+    try testing.expect(c.result == null);
+    try SocketProbe.wait_ready(&c);
+    var cancellation: SocketProbe = .{};
+    var cancel: Completion = .{ .op = .{ .cancel = .{ .c = &c } }, .userdata = &cancellation, .callback = SocketProbe.record };
+    loop.add(&cancel);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, cancellation.calls);
+    try testing.expectError(error.NotFound, cancellation.result.cancel);
+    try testing.expectEqual(2, probe.calls);
+    try probe.result.connect;
+    try testing.expectEqual(0, loop.active);
 }
