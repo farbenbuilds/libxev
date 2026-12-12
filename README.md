@@ -334,3 +334,16 @@ and epoll test suite.
  $ zig build test -Dtarget=wasm32-wasi -Dwasmtime
  ...
  ```
+
+## Downstream Windows compatibility
+
+IOCP cancellation can return `error.NotFound` when the kernel no longer
+has a matching request. Drain the target callback before reusing its
+storage. The original completion still owns its result.
+
+Windows `CancelError` and its `Timer.CancelError` and dynamic aliases
+include this error even though timer cancellation does not call CancelIoEx.
+Update exhaustive switches and use the exported error sets for callbacks
+that previously accepted only `error{Unexpected}`. The C timer callback
+still receives zero or a nonzero error code. Its signature and the opaque
+storage sizes are unchanged.

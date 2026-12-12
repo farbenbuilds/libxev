@@ -836,22 +836,13 @@ pub const Loop = struct {
                 // active count.
             },
 
-            .accept => |*v| {
-                if (completion.flags.state == .active) {
-                    const result = windows.kernel32.CancelIoEx(asSocket(v.socket), &completion.overlapped);
-                    cancel_result.?.* = if (result == windows.FALSE)
-                        windows.unexpectedError(windows.kernel32.GetLastError())
-                    else {};
-                }
-            },
-
-            inline .read, .pread, .write, .pwrite, .recv, .send, .sendto, .recvfrom => |*v| {
-                if (completion.flags.state == .active) {
-                    const result = windows.kernel32.CancelIoEx(asSocket(v.fd), &completion.overlapped);
-                    cancel_result.?.* = if (result == windows.FALSE)
-                        windows.unexpectedError(windows.kernel32.GetLastError())
-                    else {};
-                }
+            .accept, .read, .pread, .write, .pwrite, .recv, .send, .sendto, .recvfrom => {
+                if (completion.flags.state != .active) return;
+                if (windows.kernel32.CancelIoEx(completion.handle().?, &completion.overlapped) != windows.FALSE) return;
+                cancel_result.?.* = switch (windows.kernel32.GetLastError()) {
+                    .NOT_FOUND => error.NotFound,
+                    else => |err| windows.unexpectedError(err),
+                };
             },
 
             else => @panic("Not implemented"),
@@ -1388,6 +1379,8 @@ pub const Result = union(OperationType) {
 };
 
 pub const CancelError = error{
+    /// No matching kernel request remains. Still drain the target callback.
+    NotFound,
     Unexpected,
 };
 
@@ -2539,4 +2532,116 @@ test "iocp: no_wait only consumes null wakeups while active and running" {
     try loop.run(.no_wait);
     try testing.expect(loop.stopped());
     try testing.expectEqual(1, try windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 0, false));
+}
+
+const SocketProbe = struct {
+    calls: usize = 0,
+    result: Result = undefined,
+
+    fn record(ud: ?*anyopaque, _: *Loop, _: *Completion, result: Result) CallbackAction {
+        const probe: *SocketProbe = @ptrCast(@alignCast(ud.?));
+        probe.calls += 1;
+        probe.result = result;
+        return .disarm;
+    }
+
+    fn socket(family: i32) !windows.HANDLE {
+        return try windows.WSASocketW(family, windows.ws2_32.SOCK.STREAM, windows.ws2_32.IPPROTO.TCP, null, 0, windows.ws2_32.WSA_FLAG_OVERLAPPED);
+    }
+
+    fn bind(fd: windows.HANDLE, address: *net.Address) !void {
+        try iocpBind(asSocket(fd), &address.any, address.getOsSockLen());
+        var len: i32 = @sizeOf(net.Address);
+        try std.testing.expectEqual(0, windows.ws2_32.getsockname(asSocket(fd), &address.any, &len));
+    }
+
+    // Observe completion without taking its packet off the port.
+    fn wait_ready(c: *Completion) !void {
+        var bytes: u32 = 0;
+        var flags: u32 = 0;
+        for (0..2000) |_| {
+            if (windows.ws2_32.WSAGetOverlappedResult(asSocket(c.handle().?), &c.overlapped, &bytes, windows.FALSE, &flags) != windows.FALSE) return;
+            try std.testing.expectEqual(windows.ws2_32.WinsockError.WSA_IO_INCOMPLETE, windows.ws2_32.WSAGetLastError());
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+};
+
+fn test_completed_cancel(accept: bool) !void {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(windows.ws2_32.AF.INET);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+    const client = try SocketProbe.socket(windows.ws2_32.AF.INET);
+    defer iocpClose(client);
+    try testing.expectEqual(0, windows.ws2_32.connect(asSocket(client), &address.any, @intCast(address.getOsSockLen())));
+
+    var target: SocketProbe = .{};
+    var cancellation: SocketProbe = .{};
+    var c: Completion = .{
+        .op = if (accept) .{ .accept = .{ .socket = listener } } else .{ .send = .{ .fd = client, .buffer = .{ .slice = "hello" } } },
+        .userdata = &target,
+        .callback = SocketProbe.record,
+    };
+    loop.add(&c);
+    try loop.submit();
+    try SocketProbe.wait_ready(&c);
+    try testing.expectEqual(0, target.calls);
+    var cancel: Completion = .{
+        .op = .{ .cancel = .{ .c = &c } },
+        .userdata = &cancellation,
+        .callback = SocketProbe.record,
+    };
+    loop.add(&cancel);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, target.calls);
+    if (accept) {
+        iocpClose(try target.result.accept);
+    } else {
+        try testing.expectEqual(5, try target.result.send);
+    }
+    try testing.expectEqual(0, loop.active);
+    try testing.expectEqual(.dead, c.state());
+    try testing.expectEqual(.dead, cancel.state());
+    try testing.expectEqual(1, cancellation.calls);
+    try testing.expectError(error.NotFound, cancellation.result.cancel);
+}
+
+test "iocp: completed send cancellation" {
+    try test_completed_cancel(false);
+}
+
+test "iocp: completed backlog accept cancellation" {
+    try test_completed_cancel(true);
+}
+
+test "iocp: queued and dead socket cancellation skip the kernel" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var target: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .accept = .{ .socket = windows.INVALID_HANDLE_VALUE } },
+        .userdata = &target,
+        .callback = SocketProbe.record,
+    };
+    loop.add(&c);
+    for (0..2) |_| {
+        var probe: SocketProbe = .{};
+        var cancel: Completion = .{
+            .op = .{ .cancel = .{ .c = &c } },
+            .userdata = &probe,
+            .callback = SocketProbe.record,
+        };
+        loop.add(&cancel);
+        try loop.run(.until_done);
+        try std.testing.expectEqual(1, probe.calls);
+        try probe.result.cancel;
+        try std.testing.expectEqual(.dead, c.state());
+        try std.testing.expectEqual(0, target.calls);
+    }
 }
