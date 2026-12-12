@@ -88,8 +88,8 @@ fn UDPSendto(comptime xev: type) type {
         /// requeue the read if additional reads want to be performed. Additional
         /// reads simultaneously can be queued by calling this multiple times. Note
         /// that depending on the backend, the reads can happen out of order.
-        /// On error, including cancellation, the callback receives 0.0.0.0:0
-        /// as an unspecified peer. Only successful reads have a sender.
+        /// Errors (including cancellation) and readiness-only reads with an
+        /// empty slice report 0.0.0.0:0 because no sender was received.
         pub fn read(
             self: Self,
             loop: *xev.Loop,
@@ -131,9 +131,14 @@ fn UDPSendto(comptime xev: type) type {
                                 r: xev.Result,
                             ) xev.CallbackAction {
                                 const s_inner = @as(?*State, @ptrCast(@alignCast(ud))).?;
-                                const peer: std.Io.net.IpAddress = if (r.recvfrom) |_|
-                                    net.Address.initPosix(@alignCast(&c_inner.op.recvfrom.addr)).toIpAddress()
+                                const op = &c_inner.op.recvfrom;
+                                const received = if (r.recvfrom) |_|
+                                    op.buffer != .slice or op.buffer.slice.len != 0
                                 else |_|
+                                    false;
+                                const peer: std.Io.net.IpAddress = if (received)
+                                    net.Address.initPosix(@alignCast(&op.addr)).toIpAddress()
+                                else
                                     .{ .ip4 = .unspecified(0) };
                                 return @call(.always_inline, cb, .{
                                     common.userdataValue(Userdata, s_inner.userdata),
@@ -141,8 +146,8 @@ fn UDPSendto(comptime xev: type) type {
                                     c_inner,
                                     s_inner,
                                     peer,
-                                    initFd(c_inner.op.recvfrom.fd),
-                                    c_inner.op.recvfrom.buffer,
+                                    initFd(op.fd),
+                                    op.buffer,
                                     r.recvfrom,
                                 });
                             }
@@ -315,8 +320,9 @@ fn UDPSendto(comptime xev: type) type {
             var probe: ReadProbe = .{};
             var target: xev.Completion = undefined;
             var state: State = undefined;
-            var buf: [4]u8 = undefined;
-            server.read(&loop, &target, &state, .{ .slice = &buf }, ReadProbe, &probe, ReadProbe.received);
+            server.read(&loop, &target, &state, .{ .slice = &.{} }, ReadProbe, &probe, ReadProbe.received);
+            // Readiness leaves the address untouched. Seed a stale peer to detect accidental reuse.
+            target.op.recvfrom.addr = source.any;
             try loop.submit();
             try testing.expectEqual(4, try xev_posix.sendto(client.fd, "peer", 0, &destination.any, destination.getOsSockLen()));
             var pending = [_]posix.pollfd{.{ .fd = server.fd, .events = posix.POLL.IN, .revents = 0 }};
@@ -324,6 +330,16 @@ fn UDPSendto(comptime xev: type) type {
             try testing.expect(pending[0].revents & posix.POLL.IN != 0);
             try loop.run(.no_wait);
             try testing.expectEqual(1, probe.reads);
+            try testing.expect(try probe.result > 0);
+            try testing.expectEqual(std.Io.net.IpAddress{ .ip4 = .unspecified(0) }, probe.peer);
+            try testing.expectEqual(0, loop.active);
+            try testing.expect(target.state() == .dead);
+
+            // The original packet must still be queued with its real sender.
+            var buf: [4]u8 = undefined;
+            server.read(&loop, &target, &state, .{ .slice = &buf }, ReadProbe, &probe, ReadProbe.received);
+            try loop.run(.no_wait);
+            try testing.expectEqual(2, probe.reads);
             try testing.expectEqual(4, try probe.result);
             try testing.expectEqualStrings("peer", &buf);
             try testing.expectEqual(source.toIpAddress(), probe.peer);
