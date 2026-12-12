@@ -111,7 +111,11 @@ only after these notifications settle and any rearmed work finishes.
 When *add()* queues a *.cancel* request it records *error.TooLate* for
 an already committed result, even inside an earlier callback in the same
 batch. The loop processes cancellation requests at the next tick and
-checks undecided requests again in case *submit()* committed more work.
+checks undecided requests again. An explicit *submit()* does not process
+cancellations. If it commits work first, cancellation reports *error.TooLate*
+even when the target callback has already returned or rearmed in the same
+tick. For example, a close submitted inside another callback can finish
+before its pending cancellation is processed.
 
 A successful cancellation prevents a pending operation from succeeding.
 An unsubmitted I/O request is dropped. A registered filter delivers

@@ -306,7 +306,10 @@ pub const Loop = struct {
                 continue;
             }
             const target = c.op.cancel.c;
-            if (too_late(target)) {
+            // All requests in this batch observe the same dispatch, even
+            // if the callback rearmed and cleared its queued result.
+            target.flags.cancel_pending = false;
+            if (target.flags.dispatched or too_late(target)) {
                 c.result = .{ .cancel = error.TooLate };
                 self.completions.push(c);
                 continue;
@@ -423,7 +426,7 @@ pub const Loop = struct {
 
                 // Mark completion as done
                 const c = t.c;
-                c.flags.state = .dead;
+                Completion.begin_callback(c);
 
                 // We mark it as inactive here because if we rearm below
                 // the start() function will reincrement this.
@@ -471,7 +474,7 @@ pub const Loop = struct {
                 // We store whether this completion was active so we can decrement
                 // the active count later
                 const c_active = c.flags.state == .active;
-                c.flags.state = .dead;
+                Completion.begin_callback(c);
 
                 // Decrease our waiters because we are definitely processing one.
                 wait_rem -|= 1;
@@ -598,7 +601,7 @@ pub const Loop = struct {
 
                 // c is ready to be reused right away if we're disarming
                 // so we mark it as dead.
-                c.flags.state = .dead;
+                Completion.begin_callback(c);
 
                 const result = c.perform(&ev);
                 const action = c.callback(c.userdata, self, c, result);
@@ -897,7 +900,13 @@ pub const Loop = struct {
 
                 // An earlier callback can cancel a later result in this batch.
                 // Preserve that decision even after dispatch clears the result.
-                if (too_late(c.op.cancel.c)) c.result = .{ .cancel = error.TooLate };
+                const target = c.op.cancel.c;
+                if (too_late(target)) {
+                    c.result = .{ .cancel = error.TooLate };
+                } else if (!target.flags.cancel_pending) {
+                    target.flags.cancel_pending = true;
+                    target.flags.dispatched = false;
+                }
                 self.cancellations.push(c);
                 return false;
             },
@@ -1050,6 +1059,10 @@ pub const Completion = struct {
 
         /// A successful cancellation makes the target callback terminal.
         canceled: bool = false,
+
+        /// A callback can run between enqueue and the next cancellation pass.
+        cancel_pending: bool = false,
+        dispatched: bool = false,
     } = .{},
 
     /// If scheduled on a thread pool, this will be set. This is NOT a
@@ -1071,6 +1084,11 @@ pub const Completion = struct {
         /// completion is submitted with kqueue successfully
         active = 3,
     };
+
+    fn begin_callback(c: *Completion) void {
+        c.flags.state = .dead;
+        c.flags.dispatched = c.flags.cancel_pending;
+    }
 
     /// Returns the state of this completion. There are some things to
     /// be caution about when calling this function.
@@ -1715,7 +1733,8 @@ pub const Operation = union(OperationType) {
     /// Keep both completions and their buffers stable until both callbacks
     /// settle, in either order. A result already queued at add() belongs
     /// to the target callback, including any accepted fd. The loop checks
-    /// undecided requests again at the next tick before stopping the target.
+    /// undecided requests again at the next tick. Explicit submit() can
+    /// commit and dispatch work before this check, even inside a callback.
     /// For committed results the cancel callback receives error.TooLate and the
     /// target retains its normal rearm rights. Successful cancellation
     /// suppresses rearm even if the target returns .rearm.
