@@ -2715,10 +2715,13 @@ fn test_completed_cancel(case: CompletedCase) !void {
         try SocketProbe.check_and_repost(&loop, &c);
     }
     const accepted = if (case == .accept) c.op.accept.internal_accept_socket else null;
+    // The callback can transfer ownership before a cancellation assertion fails.
+    defer if (target.calls != 0 and target.result == .accept) {
+        if (target.result.accept catch null) |socket| iocpClose(socket);
+    };
     try SocketProbe.cancel_completed(&loop, &c, &target, 0);
     if (case == .accept) {
         const socket = try target.result.accept;
-        defer iocpClose(socket);
         try testing.expectEqual(accepted, socket);
     } else {
         try testing.expectEqual(5, try target.result.send);
