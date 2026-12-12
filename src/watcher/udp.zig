@@ -496,12 +496,17 @@ fn UDPSendtoIOCP(comptime xev: type) type {
                                 r: xev.Result,
                             ) xev.CallbackAction {
                                 const s_inner: *State = @ptrCast(@alignCast(ud.?));
+                                // Empty datagrams still have a sender.
+                                const peer: std.Io.net.IpAddress = if (r.recvfrom) |_|
+                                    net.Address.initPosix(@alignCast(&c_inner.op.recvfrom.addr)).toIpAddress()
+                                else |_|
+                                    .{ .ip4 = .unspecified(0) };
                                 return @call(.always_inline, cb, .{
                                     common.userdataValue(Userdata, s_inner.userdata),
                                     l_inner,
                                     c_inner,
                                     s_inner,
-                                    net.Address.initPosix(@alignCast(&c_inner.op.recvfrom.addr)).toIpAddress(),
+                                    peer,
                                     initFd(c_inner.op.recvfrom.fd),
                                     c_inner.op.recvfrom.buffer,
                                     r.recvfrom,
@@ -577,6 +582,93 @@ fn UDPSendtoIOCP(comptime xev: type) type {
                     loop.add(c);
                 },
             }
+        }
+
+        const ReadProbe = struct {
+            reads: usize = 0,
+            result: xev.ReadError!usize = undefined,
+            peer: std.Io.net.IpAddress = undefined,
+
+            cancels: usize = 0,
+            cancel_result: xev.CancelError!void = undefined,
+
+            fn received(
+                userdata: ?*ReadProbe,
+                _: *xev.Loop,
+                _: *xev.Completion,
+                _: *State,
+                peer: std.Io.net.IpAddress,
+                _: Self,
+                _: xev.ReadBuffer,
+                result: xev.ReadError!usize,
+            ) xev.CallbackAction {
+                const probe = userdata.?;
+                probe.reads += 1;
+                probe.result = result;
+                probe.peer = peer;
+                return .disarm;
+            }
+
+            fn canceled(userdata: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, result: xev.Result) xev.CallbackAction {
+                const probe: *ReadProbe = @ptrCast(@alignCast(userdata.?));
+                probe.cancels += 1;
+                probe.cancel_result = result.cancel;
+                return .disarm;
+            }
+        };
+
+        test "iocp_udp_cancel_active_receive" {
+            const testing = std.testing;
+            var loop = try xev.Loop.init(.{});
+            defer loop.deinit();
+            const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+            const server = try Self.init(address);
+            defer assert(windows.ws2_32.closesocket(@ptrCast(server.fd)) == 0);
+            try server.bind(address);
+            var probe: ReadProbe = .{};
+            var target: xev.Completion = undefined;
+            var state: State = undefined;
+            var buf: [1]u8 = undefined;
+            server.read(&loop, &target, &state, .{ .slice = &buf }, ReadProbe, &probe, ReadProbe.received);
+            @memset(std.mem.asBytes(&target.op.recvfrom.addr), 0xa5);
+            try loop.submit();
+            const pending = target.state() == .active and target.result == null and loop.active == 1;
+            var cancel: xev.Completion = .{
+                .op = .{ .cancel = .{ .c = &target } },
+                .callback = ReadProbe.canceled,
+                .userdata = &probe,
+            };
+            loop.add(&cancel);
+            try loop.run(.until_done);
+            try testing.expect(pending);
+            try testing.expectEqual(1, probe.reads);
+            try testing.expectError(error.Canceled, probe.result);
+            try testing.expectEqual(std.Io.net.IpAddress{ .ip4 = .unspecified(0) }, probe.peer);
+            try testing.expectEqual(1, probe.cancels);
+            try probe.cancel_result;
+            try testing.expectEqual(0, loop.active);
+            try testing.expect(loop.cancellations.empty());
+            try testing.expect(target.state() == .dead);
+            try testing.expect(cancel.state() == .dead);
+        }
+
+        test "iocp_udp_failed_receive_ignores_peer" {
+            const testing = std.testing;
+            var loop = try xev.Loop.init(.{});
+            defer loop.deinit();
+            var probe: ReadProbe = .{};
+            var target: xev.Completion = undefined;
+            var state: State = undefined;
+            var buf: [1]u8 = undefined;
+            const server = initFd(@ptrFromInt(4));
+            server.read(&loop, &target, &state, .{ .slice = &buf }, ReadProbe, &probe, ReadProbe.received);
+            // Simulate failure before Winsock writes the source address.
+            @memset(std.mem.asBytes(&target.op.recvfrom.addr), 0xa5);
+            const action = target.callback(target.userdata, &loop, &target, .{ .recvfrom = error.Canceled });
+            try testing.expectEqual(.disarm, action);
+            try testing.expectEqual(1, probe.reads);
+            try testing.expectError(error.Canceled, probe.result);
+            try testing.expectEqual(std.Io.net.IpAddress{ .ip4 = .unspecified(0) }, probe.peer);
         }
 
         test {
