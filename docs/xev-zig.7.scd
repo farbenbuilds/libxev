@@ -101,6 +101,32 @@ The enum value is an `xev.RunMode` described in xev(7). This call will run
 until the loop has no more active completions (`until_done`). At
 some point (in about 5 seconds), this will call the registered `timerCallback`.
 
+## KQUEUE CANCELLATION
+
+The loop decides a *.cancel* request at the start of a tick. Keep both
+completions and their buffers alive through their respective callbacks.
+A successful cancellation prevents a pending operation from succeeding.
+An unsubmitted I/O request is dropped. A registered filter delivers
+*error.Canceled* once and is removed. A pending timer delivers *.cancel*
+once instead of expiring. These terminal notifications ignore *.rearm*.
+A timer reset replaces its deadline instead of delivering a cancellation.
+Canceling an already inactive target is a successful no-op.
+
+Once *submit()* queues a result, cancellation returns *error.TooLate*.
+The target callback runs once with the original result before the cancel
+callback and can rearm normally. The original operation determines ownership.
+
+- Read, pread, recv and recvfrom preserve the bytes and sender information.
+- Accept transfers the connected descriptor to the target callback, which
+  must close it or transfer ownership.
+- Connect, write, pwrite, send, sendto, shutdown and close retain their
+  original success or failure. Cancellation never repeats the syscall.
+- Mach port messages, process notifications, timer notifications and
+  cancellation results already queued remain with their target callbacks.
+
+A dispatched thread pool job or a pending cancellation request is also
+too late to recall. A worker callback can arrive after the cancel callback.
+
 # MEMORY ALLOCATIONS
 
 You'll notice that none of the Zig APIs take an allocator as an argument.

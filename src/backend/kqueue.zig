@@ -205,6 +205,7 @@ pub const Loop = struct {
                     .deleting => if (c.kevent()) |ev| {
                         const ecanceled = errno_to_result(.CANCELED);
                         c.result = c.syscall_result(ecanceled);
+                        c.flags.canceled = true;
                         c.flags.state = .dead;
                         self.completions.push(c);
 
@@ -292,6 +293,16 @@ pub const Loop = struct {
     fn process_cancellations(self: *Loop) void {
         while (self.cancellations.pop()) |c| {
             const target = c.op.cancel.c;
+            // A worker can be writing result concurrently. Once scheduled,
+            // neither worker jobs nor other cancel requests can be recalled.
+            const irrevocable = target.flags.state == .active and
+                (target.flags.threadpool or target.op == .cancel);
+            if (irrevocable or target.result != null) {
+                c.result = .{ .cancel = error.TooLate };
+                self.completions.push(c);
+                continue;
+            }
+
             switch (target.flags.state) {
                 // If the target is dead already we do nothing.
                 .dead => {},
@@ -456,9 +467,14 @@ pub const Loop = struct {
                 // Decrease our waiters because we are definitely processing one.
                 wait_rem -|= 1;
 
-                // Completion queue items MUST have a result set.
-                const action = c.callback(c.userdata, self, c, c.result.?);
-                switch (action) {
+                // The callback may recycle the completion. Consume the queued
+                // result and snapshot cancellation before transferring ownership.
+                const result = c.result.?;
+                const canceled = c.flags.canceled;
+                c.result = null;
+                c.flags.canceled = false;
+                const action = c.callback(c.userdata, self, c, result);
+                switch (if (canceled) CallbackAction.disarm else action) {
                     // If we're active we have to schedule a delete. Otherwise
                     // we do nothing because we were never part of the kqueue.
                     .disarm => {
@@ -917,11 +933,7 @@ pub const Loop = struct {
 
     fn stop_completion(self: *Loop, c: *Completion) void {
         if (c.flags.state == .active) {
-            // A completion with a result is already in the completion queue.
-            // Cancellation is ordered after that callback so a read/accept
-            // result is never discarded; callers that need strict ordering
-            // must wait for the callback.
-            if (c.result != null) return;
+            assert(!c.flags.threadpool and c.result == null);
 
             // If this completion has a kevent associated with it, then
             // we must remove the kevent. We remove the kevent by adding it
@@ -957,6 +969,7 @@ pub const Loop = struct {
 
                 // Add to our completions so we trigger the callback.
                 c.result = .{ .timer = .cancel };
+                c.flags.canceled = true;
                 self.completions.push(c);
 
                 // Note the timers state purposely remains ACTIVE so that
@@ -1022,6 +1035,9 @@ pub const Completion = struct {
         /// the thread pool then it will NOT be registered with kqueue even
         /// if it is supported.
         threadpool: bool = false,
+
+        /// A successful cancellation makes the target callback terminal.
+        canceled: bool = false,
     } = .{},
 
     /// If scheduled on a thread pool, this will be set. This is NOT a
@@ -1309,7 +1325,7 @@ pub const Completion = struct {
     /// in the situation that kqueue fails to enqueue the completion or
     /// a raw syscall fails.
     fn syscall_result(c: *Completion, r: i32) Result {
-        const errno: posix.E = if (r >= 0) .SUCCESS else @enumFromInt(-r);
+        const errno: posix.E = if (r >= 0) .SUCCESS else @fromBackingInt(@intCast(-r));
         return switch (c.op) {
             .noop => unreachable,
 
@@ -1570,7 +1586,7 @@ fn getsockoptError(socket: posix.socket_t) ConnectError!void {
     }
 
     if (err_code == 0) return;
-    return switch (@as(posix.E, @enumFromInt(@as(u16, @intCast(err_code))))) {
+    return switch (@as(posix.E, @fromBackingInt(@intCast(err_code)))) {
         .ADDRNOTAVAIL => error.AddressUnavailable,
         .AFNOSUPPORT => error.AddressFamilyUnsupported,
         .ACCES, .PERM => error.AccessDenied,
@@ -1684,6 +1700,11 @@ pub const Operation = union(OperationType) {
 
     timer: Timer,
 
+    /// Cancellation is decided at the next tick. A result committed by
+    /// submit() belongs to the target callback, including any accepted fd.
+    /// In that case the cancel callback receives error.TooLate and the
+    /// target retains its normal rearm rights. Successful cancellation
+    /// suppresses rearm even if the target returns .rearm.
     cancel: struct {
         c: *Completion,
     },
@@ -1726,6 +1747,8 @@ const ThreadPoolError = error{
 
 pub const CancelError = error{
     Canceled,
+    /// The operation already owns a result or cannot be recalled.
+    TooLate,
 };
 
 pub const AcceptError = KEventError || std.Io.net.Server.AcceptError || error{
@@ -1943,7 +1966,7 @@ fn kevent_syscall(
 
 /// Converts a posix errno to the negative i32 format expected by syscall_result.
 inline fn errno_to_result(errno: posix.E) i32 {
-    return -@as(i32, @intCast(@intFromEnum(errno)));
+    return -@as(i32, @intCast(@backingInt(errno)));
 }
 
 /// kevent_init initializes a Kevent from a std.c.Kevent. This is used when
@@ -2731,7 +2754,7 @@ test "kqueue: mach port" {
 
     // Send a message to the port
     var msg: darwin.mach_msg_header_t = .{
-        .msgh_bits = @intFromEnum(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
+        .msgh_bits = @backingInt(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
         .msgh_size = @sizeOf(darwin.mach_msg_header_t),
         .msgh_remote_port = mach_port,
         .msgh_local_port = darwin.MACH_PORT_NULL,
@@ -2846,7 +2869,7 @@ test "kqueue: timer armed from delayed callback must not fire early" {
             ) catch unreachable;
 
             var msg: darwin.mach_msg_header_t = .{
-                .msgh_bits = @intFromEnum(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
+                .msgh_bits = @backingInt(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
                 .msgh_size = @sizeOf(darwin.mach_msg_header_t),
                 .msgh_remote_port = port,
                 .msgh_local_port = darwin.MACH_PORT_NULL,
