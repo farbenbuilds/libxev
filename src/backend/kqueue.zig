@@ -1584,6 +1584,7 @@ fn createKqueueFd() !posix.fd_t {
 
 fn mapReadError(err: anyerror) ReadError {
     return switch (err) {
+        error.ConnectionResetByPeer => error.ConnectionResetByPeer,
         error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
         error.WouldBlock => error.MissingKevent,
         else => error.Unexpected,
@@ -1796,6 +1797,7 @@ pub const ConnectError = KEventError || std.Io.net.IpAddress.ConnectError || err
 
 pub const ReadError = KEventError || error{
     EOF,
+    ConnectionResetByPeer,
     Canceled,
     MissingKevent,
     PermissionDenied,
@@ -2368,6 +2370,76 @@ test "kqueue: canceling a completed operation" {
     try loop.run(.until_done);
     try testing.expect(called);
     try testing.expect(trigger.? == .expiration);
+}
+
+test "kqueue_read_preserves_error_mappings" {
+    const testing = std.testing;
+    try testing.expectEqual(error.PermissionDenied, mapReadError(error.PermissionDenied));
+    try testing.expectEqual(error.PermissionDenied, mapReadError(error.AccessDenied));
+    try testing.expectEqual(error.MissingKevent, mapReadError(error.WouldBlock));
+    try testing.expectEqual(error.Unexpected, mapReadError(error.UnknownReadFailure));
+    try testing.expectEqual(@as(anyerror, error.ConnectionResetByPeer), mapReadError(error.ConnectionResetByPeer));
+}
+
+test "kqueue_read_maps_peer_reset" {
+    try check_peer_close(.reset, error.ConnectionResetByPeer);
+}
+
+test "kqueue_read_maps_fin_to_eof" {
+    try check_peer_close(.fin, error.EOF);
+}
+
+const PeerClose = enum { reset, fin };
+
+fn check_peer_close(mode: PeerClose, expected: anyerror) !void {
+    const testing = std.testing;
+    const Probe = struct {
+        calls: usize = 0,
+        result: ReadError!usize = undefined,
+
+        fn record(ud: ?*anyopaque, _: *Loop, _: *Completion, result: Result) CallbackAction {
+            const probe: *@This() = @ptrCast(@alignCast(ud.?));
+            probe.calls += 1;
+            probe.result = result.recv;
+            return .disarm;
+        }
+    };
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try xev_posix.socket(address.any.family, posix.SOCK.STREAM, 0);
+    defer xev_posix.close(listener);
+    try xev_posix.bind(listener, &address.any, address.getOsSockLen());
+    try xev_posix.listen(listener, 1);
+    var len = address.getOsSockLen();
+    try xev_posix.getsockname(listener, &address.any, &len);
+
+    const server = connected: {
+        const client = try xev_posix.socket(address.any.family, posix.SOCK.STREAM, 0);
+        defer xev_posix.close(client);
+        try xev_posix.connect(client, &address.any, len);
+        if (mode == .reset) {
+            const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
+            try posix.setsockopt(client, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&linger));
+        }
+        break :connected try xev_posix.accept(listener, &address.any, &len, 0);
+    };
+    defer xev_posix.close(server);
+
+    var probe: Probe = .{};
+    var buf: [1]u8 = undefined;
+    var completion: Completion = .{
+        .op = .{ .recv = .{ .fd = server, .buffer = .{ .slice = &buf } } },
+        .userdata = &probe,
+        .callback = Probe.record,
+    };
+    loop.add(&completion);
+    try loop.run(.until_done);
+    try loop.run(.no_wait);
+    try testing.expect(loop.done());
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectError(expected, probe.result);
 }
 
 test "kqueue: socket accept/connect/send/recv/close" {
