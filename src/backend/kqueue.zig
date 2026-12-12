@@ -3342,3 +3342,131 @@ test "kqueue: timer_carries_second" {
     try std.testing.expect(deadline_ms >= before + 1002);
     try std.testing.expectEqual(loop.now() + 1002, deadline_ms);
 }
+
+const CancelProbe = struct {
+    targets: usize = 0,
+    cancels: usize = 0,
+    failure: ?anyerror = null,
+    outcome: ?Result = null,
+    rearm: bool = false,
+    closed: bool = false,
+
+    fn record(ud: ?*anyopaque, _: *Loop, _: *Completion, r: Result) CallbackAction {
+        const probe: *CancelProbe = @ptrCast(@alignCast(ud.?));
+        if (r == .cancel) {
+            probe.cancels += 1;
+            r.cancel catch |err| {
+                probe.failure = err;
+            };
+            return .disarm;
+        }
+
+        probe.targets += 1;
+        probe.outcome = r;
+        if (r == .accept) {
+            const fd = r.accept catch return .disarm;
+            probe.closed = std.c.close(fd) == 0;
+        }
+        return if (probe.rearm) .rearm else .disarm;
+    }
+
+    fn exercise(loop: *Loop, target: *Completion, probe: *CancelProbe, queued: bool) !void {
+        target.callback = record;
+        target.userdata = probe;
+        loop.add(target);
+        try loop.submit();
+        try std.testing.expectEqual(queued, target.result != null);
+        var cancel: Completion = .{
+            .op = .{ .cancel = .{ .c = target } },
+            .callback = record,
+            .userdata = probe,
+        };
+        loop.add(&cancel);
+        try loop.run(.no_wait);
+        try std.testing.expectEqual(1, probe.targets);
+        try std.testing.expectEqual(1, probe.cancels);
+        try std.testing.expectEqual(0, loop.active);
+        try std.testing.expect(loop.submissions.empty());
+        try std.testing.expect(loop.completions.empty());
+        try std.testing.expect(target.state() == .dead);
+        try std.testing.expect(cancel.state() == .dead);
+    }
+
+    fn check_filter(loop: *Loop, writer: posix.fd_t) !void {
+        try std.testing.expectEqual(1, std.c.write(writer, "b", 1));
+        var events: [1]Kevent = undefined;
+        const now = std.mem.zeroes(posix.timespec);
+        try std.testing.expectEqual(0, try kevent_syscall(loop.kqueue_fd, &.{}, &events, &now));
+    }
+};
+
+test "kqueue: queued_cancel_preserves_io pipe" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const fds = try make_pipe();
+    defer xev_posix.close(fds[0]);
+    defer xev_posix.close(fds[1]);
+    try std.testing.expectEqual(1, std.c.write(fds[1], "a", 1));
+    var buf: [1]u8 = undefined;
+    var read: Completion = .{ .op = .{ .read = .{ .fd = fds[0], .buffer = .{ .slice = &buf } } } };
+    var probe: CancelProbe = .{};
+    try CancelProbe.exercise(&loop, &read, &probe, true);
+    try std.testing.expectEqual(1, try probe.outcome.?.read);
+    try std.testing.expectEqualStrings("a", &buf);
+    try CancelProbe.check_filter(&loop, fds[1]);
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), probe.failure);
+}
+
+test "kqueue: queued_cancel_preserves_io accept" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var addr = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try xev_posix.socket(addr.any.family, posix.SOCK.STREAM, 0);
+    defer xev_posix.close(listener);
+    try xev_posix.bind(listener, &addr.any, addr.getOsSockLen());
+    try xev_posix.listen(listener, 1);
+    var len = addr.getOsSockLen();
+    try xev_posix.getsockname(listener, &addr.any, &len);
+    const client = try xev_posix.socket(addr.any.family, posix.SOCK.STREAM, 0);
+    defer xev_posix.close(client);
+    try xev_posix.connect(client, &addr.any, len);
+    var accept: Completion = .{ .op = .{ .accept = .{ .socket = listener } } };
+    var probe: CancelProbe = .{};
+    try CancelProbe.exercise(&loop, &accept, &probe, true);
+    const fd = try probe.outcome.?.accept;
+    try std.testing.expect(probe.closed);
+    try std.testing.expectEqual(posix.E.BADF, posix.errno(std.c.fcntl(fd, posix.F.GETFD)));
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), probe.failure);
+}
+
+test "kqueue: queued_cancel_preserves_io shutdown and close" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const fd = try xev_posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    var shutdown: Completion = .{ .op = .{ .shutdown = .{ .socket = fd } } };
+    var close: Completion = .{ .op = .{ .close = .{ .fd = fd } } };
+    var first: CancelProbe = .{};
+    var second: CancelProbe = .{};
+    try CancelProbe.exercise(&loop, &shutdown, &first, true);
+    try CancelProbe.exercise(&loop, &close, &second, true);
+    try std.testing.expectError(error.SocketUnconnected, first.outcome.?.shutdown);
+    try second.outcome.?.close;
+    try std.testing.expectEqual(posix.E.BADF, posix.errno(std.c.fcntl(fd, posix.F.GETFD)));
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), first.failure);
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), second.failure);
+}
+
+test "kqueue: canceled_cannot_rearm" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const fds = try make_pipe();
+    defer xev_posix.close(fds[0]);
+    defer xev_posix.close(fds[1]);
+    var buf: [1]u8 = undefined;
+    var read: Completion = .{ .op = .{ .read = .{ .fd = fds[0], .buffer = .{ .slice = &buf } } } };
+    var probe: CancelProbe = .{ .rearm = true };
+    try CancelProbe.exercise(&loop, &read, &probe, false);
+    try std.testing.expectError(error.Canceled, probe.outcome.?.read);
+    try std.testing.expect(probe.failure == null);
+    try CancelProbe.check_filter(&loop, fds[1]);
+}
