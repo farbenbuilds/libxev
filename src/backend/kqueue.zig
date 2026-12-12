@@ -3582,3 +3582,66 @@ test "kqueue: queued_cancel_preserves_io from an earlier callback" {
         try std.testing.expect(b.state() == .dead and cancel.state() == .dead);
     }
 }
+
+test "kqueue: queued_cancel_preserves_io across nested submit" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const pipe = try make_pipe();
+
+    const Context = struct {
+        target: *Completion,
+        cancel: *Completion,
+        order: [3]u8 = @splat(0),
+        calls: usize = 0,
+        failure: ?anyerror = null,
+
+        fn record(ud: ?*anyopaque, event_loop: *Loop, c: *Completion, r: Result) CallbackAction {
+            const ctx: *@This() = @ptrCast(@alignCast(ud.?));
+            const index = ctx.calls;
+            ctx.calls += 1;
+            if (index >= ctx.order.len) return .disarm;
+            if (r == .cancel) {
+                ctx.order[index] = 'C';
+                r.cancel catch |err| {
+                    ctx.failure = err;
+                };
+                return .disarm;
+            }
+            r.close catch return .disarm;
+            if (c == ctx.target) {
+                ctx.order[index] = 'B';
+                return .disarm;
+            }
+            ctx.order[index] = 'A';
+            event_loop.add(ctx.target);
+            event_loop.add(ctx.cancel);
+            event_loop.submit() catch |err| {
+                ctx.failure = err;
+            };
+            return .disarm;
+        }
+    };
+
+    var target: Completion = .{};
+    var cancel: Completion = .{};
+    var ctx: Context = .{ .target = &target, .cancel = &cancel };
+    var first: Completion = .{
+        .op = .{ .close = .{ .fd = pipe[0] } },
+        .callback = Context.record,
+        .userdata = &ctx,
+    };
+    target = .{ .op = .{ .close = .{ .fd = pipe[1] } }, .callback = Context.record, .userdata = &ctx };
+    cancel = .{ .op = .{ .cancel = .{ .c = &target } }, .callback = Context.record, .userdata = &ctx };
+
+    loop.add(&first);
+    try loop.run(.no_wait);
+    try std.testing.expectEqualStrings("AB", ctx.order[0..2]);
+    try std.testing.expectEqual(2, ctx.calls);
+    try std.testing.expectEqual(posix.E.BADF, posix.errno(std.c.fcntl(pipe[1], posix.F.GETFD)));
+    try loop.run(.no_wait);
+    try std.testing.expectEqualStrings("ABC", &ctx.order);
+    try std.testing.expectEqual(3, ctx.calls);
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), ctx.failure);
+    try std.testing.expectEqual(0, loop.active);
+    try std.testing.expect(loop.done());
+}
