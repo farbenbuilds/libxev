@@ -1306,13 +1306,18 @@ pub const Completion = struct {
             },
 
             .recvfrom => |*op| res: {
-                const n_: ReadError!usize = switch (op.buffer) {
-                    .slice => |v| if (v.len == 0) empty: {
-                        const ev = ev_ orelse
-                            break :res .{ .read = error.MissingKevent };
-                        break :empty @intCast(ev.data);
-                    } else xev_posix.recvfrom(op.fd, v, 0, &op.addr, &op.addr_size) catch |err| mapReadError(err),
-                    .array => |*v| xev_posix.recvfrom(op.fd, v, 0, &op.addr, &op.addr_size) catch |err| mapReadError(err),
+                const buffer: []u8 = switch (op.buffer) {
+                    .slice => |v| v,
+                    .array => |*v| v,
+                };
+                const n_: ReadError!usize = if (buffer.len == 0) empty: {
+                    const ev = ev_ orelse
+                        break :res .{ .read = error.MissingKevent };
+                    break :empty @intCast(ev.data);
+                } else receive: {
+                    // recvfrom overwrites the capacity with the peer length on each arm.
+                    op.addr_size = @sizeOf(net.Address);
+                    break :receive xev_posix.recvfrom(op.fd, buffer, 0, &op.addr.any, &op.addr_size) catch |err| mapReadError(err);
                 };
 
                 break :res .{
@@ -1716,8 +1721,8 @@ pub const Operation = union(OperationType) {
     recvfrom: struct {
         fd: posix.fd_t,
         buffer: ReadBuffer,
-        addr: posix.sockaddr = undefined,
-        addr_size: posix.socklen_t = @sizeOf(posix.sockaddr),
+        addr: net.Address = undefined,
+        addr_size: posix.socklen_t = @sizeOf(net.Address),
     },
 
     close: struct {
