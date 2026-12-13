@@ -584,7 +584,7 @@ pub const Loop = struct {
     fn timer_next(next_ms: u64) wasi.timestamp_t {
         // Get the absolute time we'll execute this timer next.
         var now_ts: wasi.timestamp_t = undefined;
-        switch (wasi.clock_time_get(@as(u32, @bitCast(posix.CLOCK.MONOTONIC)), 1, &now_ts)) {
+        switch (wasi.clock_time_get(posix.CLOCK.MONOTONIC, 1, &now_ts)) {
             .SUCCESS => {},
             .INVAL => unreachable,
             else => unreachable,
@@ -1649,4 +1649,12 @@ test "wasi: file" {
     defer f_verify.close();
     read_len = try f_verify.readAll(&read_buf);
     try testing.expectEqualStrings(write_buf, read_buf[0..read_len.?]);
+}
+
+test "wasi_poll: timer_carries_second" {
+    const before = try Loop.get_now();
+    const deadline = Loop.timer_next(1002);
+    const after = try Loop.get_now();
+    try std.testing.expect(deadline >= before + 1_002_000_000);
+    try std.testing.expect(deadline <= after + 1_002_000_000);
 }

@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const posix = std.posix;
+const timer_deadline = @import("timer_deadline.zig");
 const darwin = @import("../darwin.zig");
 const xev_posix = @import("../posix.zig");
 const net = xev_posix.net;
@@ -698,29 +699,9 @@ pub const Loop = struct {
     }
 
     fn timer_next(self: *Loop, next_ms: u64) posix.timespec {
-        // Get the timestamp of the absolute time that we'll execute this timer.
-        // There are lots of failure scenarios here in math. If we see any
-        // of them we just use the maximum value.
-        const max: posix.timespec = .{
-            .sec = std.math.maxInt(isize),
-            .nsec = std.math.maxInt(isize),
-        };
-
-        const next_s = std.math.cast(isize, next_ms / std.time.ms_per_s) orelse
-            return max;
-        const next_ns = std.math.cast(
-            isize,
-            (next_ms % std.time.ms_per_s) * std.time.ns_per_ms,
-        ) orelse return max;
-
-        self.update_now();
-
-        return .{
-            .sec = std.math.add(isize, self.cached_now.sec, next_s) catch
-                return max,
-            .nsec = std.math.add(isize, self.cached_now.nsec, next_ns) catch
-                return max,
-        };
+        // Only compile-time tests supply their own clock sample.
+        if (!builtin.is_test or !@inComptime()) self.update_now();
+        return timer_deadline.after_ms(self.cached_now, next_ms);
     }
 
     fn done(self: *Loop) bool {
@@ -3348,4 +3329,30 @@ test "kqueue: rearm from a non-kqueue completion resubmits" {
 
     try testing.expectEqual(@as(usize, 2), context.closes);
     try testing.expectEqual(@as(usize, 0), loop.active);
+}
+
+test "kqueue: timer_carries_second" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    loop.update_now();
+    const before = loop.now();
+    const deadline = loop.timer_next(1002);
+    try std.testing.expect(deadline.nsec < std.time.ns_per_s);
+    const deadline_ms = deadline.sec * std.time.ms_per_s + @divFloor(deadline.nsec, std.time.ns_per_ms);
+    try std.testing.expect(deadline_ms >= before + 1002);
+    try std.testing.expectEqual(loop.now() + 1002, deadline_ms);
+}
+
+test "kqueue: timer_carries_second on arm" {
+    const deadline = comptime blk: {
+        var loop: Loop = undefined;
+        loop.submissions = .{};
+        loop.cached_now = .{ .sec = 4, .nsec = 999_500_000 };
+        var completion: Completion = undefined;
+        loop.timer(&completion, 1002, null, noopCallback);
+        break :blk completion.op.timer.next;
+    };
+    try std.testing.expectEqual(6, deadline.sec);
+    try std.testing.expectEqual(1_500_000, deadline.nsec);
 }
