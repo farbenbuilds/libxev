@@ -205,6 +205,7 @@ pub const Loop = struct {
                     .deleting => if (c.kevent()) |ev| {
                         const ecanceled = errno_to_result(.CANCELED);
                         c.result = c.syscall_result(ecanceled);
+                        c.flags.canceled = true;
                         c.flags.state = .dead;
                         self.completions.push(c);
 
@@ -286,12 +287,34 @@ pub const Loop = struct {
         }
     }
 
+    fn too_late(target: *const Completion) bool {
+        // A scheduled worker can write result concurrently.
+        if (target.flags.state == .active and
+            (target.flags.threadpool or target.op == .cancel)) return true;
+        return target.result != null;
+    }
+
     /// Process the cancellations queue. This doesn't call any callbacks
     /// or perform any syscalls. This just shuffles state around and sets
     /// things up for cancellation to occur.
     fn process_cancellations(self: *Loop) void {
         while (self.cancellations.pop()) |c| {
+            // A queued target may have dispatched since add(). Only revisit
+            // undecided requests, including ones followed by explicit submit().
+            if (c.result != null) {
+                self.completions.push(c);
+                continue;
+            }
             const target = c.op.cancel.c;
+            // All requests in this batch observe the same dispatch, even
+            // if the callback rearmed and cleared its queued result.
+            target.flags.cancel_pending = false;
+            if (target.flags.dispatched or too_late(target)) {
+                c.result = .{ .cancel = error.TooLate };
+                self.completions.push(c);
+                continue;
+            }
+
             switch (target.flags.state) {
                 // If the target is dead already we do nothing.
                 .dead => {},
@@ -403,7 +426,7 @@ pub const Loop = struct {
 
                 // Mark completion as done
                 const c = t.c;
-                c.flags.state = .dead;
+                Completion.begin_callback(c);
 
                 // We mark it as inactive here because if we rearm below
                 // the start() function will reincrement this.
@@ -451,14 +474,19 @@ pub const Loop = struct {
                 // We store whether this completion was active so we can decrement
                 // the active count later
                 const c_active = c.flags.state == .active;
-                c.flags.state = .dead;
+                Completion.begin_callback(c);
 
                 // Decrease our waiters because we are definitely processing one.
                 wait_rem -|= 1;
 
-                // Completion queue items MUST have a result set.
-                const action = c.callback(c.userdata, self, c, c.result.?);
-                switch (action) {
+                // The callback may recycle the completion. Consume the queued
+                // result and snapshot cancellation before transferring ownership.
+                const result = c.result.?;
+                const canceled = c.flags.canceled;
+                c.result = null;
+                c.flags.canceled = false;
+                const action = c.callback(c.userdata, self, c, result);
+                switch (if (canceled) CallbackAction.disarm else action) {
                     // If we're active we have to schedule a delete. Otherwise
                     // we do nothing because we were never part of the kqueue.
                     .disarm => {
@@ -573,7 +601,7 @@ pub const Loop = struct {
 
                 // c is ready to be reused right away if we're disarming
                 // so we mark it as dead.
-                c.flags.state = .dead;
+                Completion.begin_callback(c);
 
                 const result = c.perform(&ev);
                 const action = c.callback(c.userdata, self, c, result);
@@ -871,6 +899,15 @@ pub const Loop = struct {
                 self.active += 1;
                 c.flags.state = .active;
 
+                // An earlier callback can cancel a later result in this batch.
+                // Preserve that decision even after dispatch clears the result.
+                const target = c.op.cancel.c;
+                if (too_late(target)) {
+                    c.result = .{ .cancel = error.TooLate };
+                } else if (!target.flags.cancel_pending) {
+                    target.flags.cancel_pending = true;
+                    target.flags.dispatched = false;
+                }
                 self.cancellations.push(c);
                 return false;
             },
@@ -918,11 +955,7 @@ pub const Loop = struct {
 
     fn stop_completion(self: *Loop, c: *Completion) void {
         if (c.flags.state == .active) {
-            // A completion with a result is already in the completion queue.
-            // Cancellation is ordered after that callback so a read/accept
-            // result is never discarded; callers that need strict ordering
-            // must wait for the callback.
-            if (c.result != null) return;
+            assert(!c.flags.threadpool and c.result == null);
 
             // If this completion has a kevent associated with it, then
             // we must remove the kevent. We remove the kevent by adding it
@@ -958,6 +991,7 @@ pub const Loop = struct {
 
                 // Add to our completions so we trigger the callback.
                 c.result = .{ .timer = .cancel };
+                c.flags.canceled = true;
                 self.completions.push(c);
 
                 // Note the timers state purposely remains ACTIVE so that
@@ -1023,6 +1057,13 @@ pub const Completion = struct {
         /// the thread pool then it will NOT be registered with kqueue even
         /// if it is supported.
         threadpool: bool = false,
+
+        /// A successful cancellation makes the target callback terminal.
+        canceled: bool = false,
+
+        /// A callback can run between enqueue and the next cancellation pass.
+        cancel_pending: bool = false,
+        dispatched: bool = false,
     } = .{},
 
     /// If scheduled on a thread pool, this will be set. This is NOT a
@@ -1044,6 +1085,11 @@ pub const Completion = struct {
         /// completion is submitted with kqueue successfully
         active = 3,
     };
+
+    fn begin_callback(c: *Completion) void {
+        c.flags.state = .dead;
+        c.flags.dispatched = c.flags.cancel_pending;
+    }
 
     /// Returns the state of this completion. There are some things to
     /// be caution about when calling this function.
@@ -1310,7 +1356,7 @@ pub const Completion = struct {
     /// in the situation that kqueue fails to enqueue the completion or
     /// a raw syscall fails.
     fn syscall_result(c: *Completion, r: i32) Result {
-        const errno: posix.E = if (r >= 0) .SUCCESS else @enumFromInt(-r);
+        const errno: posix.E = if (r >= 0) .SUCCESS else @fromBackingInt(@intCast(-r));
         return switch (c.op) {
             .noop => unreachable,
 
@@ -1571,7 +1617,7 @@ fn getsockoptError(socket: posix.socket_t) ConnectError!void {
     }
 
     if (err_code == 0) return;
-    return switch (@as(posix.E, @enumFromInt(@as(u16, @intCast(err_code))))) {
+    return switch (@as(posix.E, @fromBackingInt(@intCast(err_code)))) {
         .ADDRNOTAVAIL => error.AddressUnavailable,
         .AFNOSUPPORT => error.AddressFamilyUnsupported,
         .ACCES, .PERM => error.AccessDenied,
@@ -1685,6 +1731,14 @@ pub const Operation = union(OperationType) {
 
     timer: Timer,
 
+    /// Keep both completions and their buffers stable until both callbacks
+    /// settle, in either order. A result already queued at add() belongs
+    /// to the target callback, including any accepted fd. The loop checks
+    /// undecided requests again at the next tick. Explicit submit() can
+    /// commit and dispatch work before this check, even inside a callback.
+    /// For committed results the cancel callback receives error.TooLate and the
+    /// target retains its normal rearm rights. Successful cancellation
+    /// suppresses rearm even if the target returns .rearm.
     cancel: struct {
         c: *Completion,
     },
@@ -1727,6 +1781,8 @@ const ThreadPoolError = error{
 
 pub const CancelError = error{
     Canceled,
+    /// The operation already owns a result or cannot be recalled.
+    TooLate,
 };
 
 pub const AcceptError = KEventError || std.Io.net.Server.AcceptError || error{
@@ -1944,7 +2000,7 @@ fn kevent_syscall(
 
 /// Converts a posix errno to the negative i32 format expected by syscall_result.
 inline fn errno_to_result(errno: posix.E) i32 {
-    return -@as(i32, @intCast(@intFromEnum(errno)));
+    return -@as(i32, @intCast(@backingInt(errno)));
 }
 
 /// kevent_init initializes a Kevent from a std.c.Kevent. This is used when
@@ -2732,7 +2788,7 @@ test "kqueue: mach port" {
 
     // Send a message to the port
     var msg: darwin.mach_msg_header_t = .{
-        .msgh_bits = @intFromEnum(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
+        .msgh_bits = @backingInt(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
         .msgh_size = @sizeOf(darwin.mach_msg_header_t),
         .msgh_remote_port = mach_port,
         .msgh_local_port = darwin.MACH_PORT_NULL,
@@ -2847,7 +2903,7 @@ test "kqueue: timer armed from delayed callback must not fire early" {
             ) catch unreachable;
 
             var msg: darwin.mach_msg_header_t = .{
-                .msgh_bits = @intFromEnum(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
+                .msgh_bits = @backingInt(posix.system.MACH.MSG.TYPE.MAKE_SEND_ONCE),
                 .msgh_size = @sizeOf(darwin.mach_msg_header_t),
                 .msgh_remote_port = port,
                 .msgh_local_port = darwin.MACH_PORT_NULL,
@@ -3355,4 +3411,276 @@ test "kqueue: timer_carries_second on arm" {
     };
     try std.testing.expectEqual(6, deadline.sec);
     try std.testing.expectEqual(1_500_000, deadline.nsec);
+}
+
+const CancelProbe = struct {
+    targets: usize = 0,
+    cancels: usize = 0,
+    failure: ?anyerror = null,
+    outcome: ?Result = null,
+    rearm: bool = false,
+    closed: bool = false,
+
+    fn record(ud: ?*anyopaque, _: *Loop, _: *Completion, r: Result) CallbackAction {
+        const probe: *CancelProbe = @ptrCast(@alignCast(ud.?));
+        if (r == .cancel) {
+            probe.cancels += 1;
+            r.cancel catch |err| {
+                probe.failure = err;
+            };
+            return .disarm;
+        }
+
+        probe.targets += 1;
+        probe.outcome = r;
+        if (r == .accept) {
+            const fd = r.accept catch return .disarm;
+            probe.closed = std.c.close(fd) == 0;
+        }
+        return if (probe.rearm) .rearm else .disarm;
+    }
+
+    fn exercise(loop: *Loop, target: *Completion, probe: *CancelProbe, queued: bool) !void {
+        target.callback = record;
+        target.userdata = probe;
+        loop.add(target);
+        try loop.submit();
+        try std.testing.expectEqual(queued, target.result != null);
+        var cancel: Completion = .{
+            .op = .{ .cancel = .{ .c = target } },
+            .callback = record,
+            .userdata = probe,
+        };
+        loop.add(&cancel);
+        try loop.run(.no_wait);
+        try std.testing.expectEqual(1, probe.targets);
+        try std.testing.expectEqual(1, probe.cancels);
+        try std.testing.expectEqual(0, loop.active);
+        try std.testing.expect(loop.submissions.empty());
+        try std.testing.expect(loop.completions.empty());
+        try std.testing.expect(target.state() == .dead);
+        try std.testing.expect(cancel.state() == .dead);
+    }
+
+    fn check_filter(loop: *Loop, writer: posix.fd_t) !void {
+        try std.testing.expectEqual(1, std.c.write(writer, "b", 1));
+        var events: [1]Kevent = undefined;
+        const now = std.mem.zeroes(posix.timespec);
+        try std.testing.expectEqual(0, try kevent_syscall(loop.kqueue_fd, &.{}, &events, &now));
+    }
+};
+
+test "kqueue: queued_cancel_preserves_io pipe" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const fds = try make_pipe();
+    defer xev_posix.close(fds[0]);
+    defer xev_posix.close(fds[1]);
+    try std.testing.expectEqual(1, std.c.write(fds[1], "a", 1));
+    var buf: [1]u8 = undefined;
+    var read: Completion = .{ .op = .{ .read = .{ .fd = fds[0], .buffer = .{ .slice = &buf } } } };
+    var probe: CancelProbe = .{};
+    try CancelProbe.exercise(&loop, &read, &probe, true);
+    try std.testing.expectEqual(1, try probe.outcome.?.read);
+    try std.testing.expectEqualStrings("a", &buf);
+    try CancelProbe.check_filter(&loop, fds[1]);
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), probe.failure);
+}
+
+test "kqueue: queued_cancel_preserves_io accept" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var addr = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try xev_posix.socket(addr.any.family, posix.SOCK.STREAM, 0);
+    defer xev_posix.close(listener);
+    try xev_posix.bind(listener, &addr.any, addr.getOsSockLen());
+    try xev_posix.listen(listener, 1);
+    var len = addr.getOsSockLen();
+    try xev_posix.getsockname(listener, &addr.any, &len);
+    const client = try xev_posix.socket(addr.any.family, posix.SOCK.STREAM, 0);
+    defer xev_posix.close(client);
+    try xev_posix.connect(client, &addr.any, len);
+
+    // connect() can return before the listener is readable to zero-timeout submit().
+    var pending = [_]posix.pollfd{.{ .fd = listener, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(1, try posix.poll(&pending, 5000));
+    try std.testing.expect(pending[0].revents & posix.POLL.IN != 0);
+
+    var accept: Completion = .{ .op = .{ .accept = .{ .socket = listener } } };
+    var probe: CancelProbe = .{};
+    try CancelProbe.exercise(&loop, &accept, &probe, true);
+    const fd = try probe.outcome.?.accept;
+    try std.testing.expect(probe.closed);
+    try std.testing.expectEqual(posix.E.BADF, posix.errno(std.c.fcntl(fd, posix.F.GETFD)));
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), probe.failure);
+}
+
+test "kqueue: queued_cancel_preserves_io shutdown and close" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const fd = try xev_posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    var shutdown: Completion = .{ .op = .{ .shutdown = .{ .socket = fd } } };
+    var close: Completion = .{ .op = .{ .close = .{ .fd = fd } } };
+    var first: CancelProbe = .{};
+    var second: CancelProbe = .{};
+    try CancelProbe.exercise(&loop, &shutdown, &first, true);
+    try CancelProbe.exercise(&loop, &close, &second, true);
+    try std.testing.expectError(error.SocketUnconnected, first.outcome.?.shutdown);
+    try second.outcome.?.close;
+    try std.testing.expectEqual(posix.E.BADF, posix.errno(std.c.fcntl(fd, posix.F.GETFD)));
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), first.failure);
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), second.failure);
+}
+
+test "kqueue: canceled_cannot_rearm" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const fds = try make_pipe();
+    defer xev_posix.close(fds[0]);
+    defer xev_posix.close(fds[1]);
+    var buf: [1]u8 = undefined;
+    var read: Completion = .{ .op = .{ .read = .{ .fd = fds[0], .buffer = .{ .slice = &buf } } } };
+    var probe: CancelProbe = .{ .rearm = true };
+    try CancelProbe.exercise(&loop, &read, &probe, false);
+    try std.testing.expectError(error.Canceled, probe.outcome.?.read);
+    try std.testing.expect(probe.failure == null);
+    try CancelProbe.check_filter(&loop, fds[1]);
+}
+
+test "kqueue: queued_cancel_preserves_io from an earlier callback" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const first = try make_pipe();
+    defer xev_posix.close(first[0]);
+    defer xev_posix.close(first[1]);
+    const second = try make_pipe();
+    defer xev_posix.close(second[0]);
+    defer xev_posix.close(second[1]);
+
+    const Context = struct {
+        cancel: *Completion,
+        order: [3]u8 = @splat(0),
+        calls: usize = 0,
+        failure: ?anyerror = null,
+
+        fn record(ud: ?*anyopaque, event_loop: *Loop, c: *Completion, r: Result) CallbackAction {
+            const ctx: *@This() = @ptrCast(@alignCast(ud.?));
+            const index = ctx.calls;
+            ctx.calls += 1;
+            if (index >= ctx.order.len) return .disarm;
+            if (r == .cancel) {
+                ctx.order[index] = 'C';
+                r.cancel catch |err| {
+                    ctx.failure = err;
+                };
+                return .disarm;
+            }
+            const n = r.read catch return .disarm;
+            if (n != 1) return .disarm;
+            ctx.order[index] = c.op.read.buffer.slice[0];
+            if (ctx.order[index] == 'A') event_loop.add(ctx.cancel);
+            return .disarm;
+        }
+    };
+
+    var cancel: Completion = .{};
+    var ctx: Context = .{ .cancel = &cancel };
+    var buf: [2]u8 = undefined;
+    var a: Completion = .{
+        .op = .{ .read = .{ .fd = first[0], .buffer = .{ .slice = buf[0..1] } } },
+        .callback = Context.record,
+        .userdata = &ctx,
+    };
+    var b: Completion = .{
+        .op = .{ .read = .{ .fd = second[0], .buffer = .{ .slice = buf[1..2] } } },
+        .callback = Context.record,
+        .userdata = &ctx,
+    };
+    cancel = .{ .op = .{ .cancel = .{ .c = &b } }, .callback = Context.record, .userdata = &ctx };
+
+    // Separate submissions establish FIFO order independently of kevent ordering.
+    // Reuse the same storage only after both callbacks have settled.
+    for (0..2) |_| {
+        ctx = .{ .cancel = &cancel };
+        try std.testing.expectEqual(1, std.c.write(first[1], "A", 1));
+        loop.add(&a);
+        try loop.submit();
+        try std.testing.expect(a.result != null);
+        try std.testing.expectEqual(1, std.c.write(second[1], "B", 1));
+        loop.add(&b);
+        try loop.submit();
+        try std.testing.expect(b.result != null);
+
+        try loop.run(.no_wait);
+        try loop.run(.no_wait);
+        try std.testing.expectEqual(3, ctx.calls);
+        try std.testing.expectEqualStrings("ABC", &ctx.order);
+        try std.testing.expectEqual(@as(?anyerror, error.TooLate), ctx.failure);
+        try std.testing.expectEqual(0, loop.active);
+        try std.testing.expect(loop.done());
+        try std.testing.expect(b.state() == .dead and cancel.state() == .dead);
+    }
+}
+
+test "kqueue: queued_cancel_preserves_io across nested submit" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const pipe = try make_pipe();
+
+    const Context = struct {
+        target: *Completion,
+        cancel: *Completion,
+        order: [3]u8 = @splat(0),
+        calls: usize = 0,
+        failure: ?anyerror = null,
+
+        fn record(ud: ?*anyopaque, event_loop: *Loop, c: *Completion, r: Result) CallbackAction {
+            const ctx: *@This() = @ptrCast(@alignCast(ud.?));
+            const index = ctx.calls;
+            ctx.calls += 1;
+            if (index >= ctx.order.len) return .disarm;
+            if (r == .cancel) {
+                ctx.order[index] = 'C';
+                r.cancel catch |err| {
+                    ctx.failure = err;
+                };
+                return .disarm;
+            }
+            r.close catch return .disarm;
+            if (c == ctx.target) {
+                ctx.order[index] = 'B';
+                return .disarm;
+            }
+            ctx.order[index] = 'A';
+            event_loop.add(ctx.target);
+            event_loop.add(ctx.cancel);
+            event_loop.submit() catch |err| {
+                ctx.failure = err;
+            };
+            return .disarm;
+        }
+    };
+
+    var target: Completion = .{};
+    var cancel: Completion = .{};
+    var ctx: Context = .{ .target = &target, .cancel = &cancel };
+    var first: Completion = .{
+        .op = .{ .close = .{ .fd = pipe[0] } },
+        .callback = Context.record,
+        .userdata = &ctx,
+    };
+    target = .{ .op = .{ .close = .{ .fd = pipe[1] } }, .callback = Context.record, .userdata = &ctx };
+    cancel = .{ .op = .{ .cancel = .{ .c = &target } }, .callback = Context.record, .userdata = &ctx };
+
+    loop.add(&first);
+    try loop.run(.no_wait);
+    try std.testing.expectEqualStrings("AB", ctx.order[0..2]);
+    try std.testing.expectEqual(2, ctx.calls);
+    try std.testing.expectEqual(posix.E.BADF, posix.errno(std.c.fcntl(pipe[1], posix.F.GETFD)));
+    try loop.run(.no_wait);
+    try std.testing.expectEqualStrings("ABC", &ctx.order);
+    try std.testing.expectEqual(3, ctx.calls);
+    try std.testing.expectEqual(@as(?anyerror, error.TooLate), ctx.failure);
+    try std.testing.expectEqual(0, loop.active);
+    try std.testing.expect(loop.done());
 }

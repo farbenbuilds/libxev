@@ -101,6 +101,44 @@ The enum value is an `xev.RunMode` described in xev(7). This call will run
 until the loop has no more active completions (`until_done`). At
 some point (in about 5 seconds), this will call the registered `timerCallback`.
 
+## KQUEUE CANCELLATION
+
+Keep the target and cancel completions, buffers and callback data alive
+at stable addresses until both callbacks have returned, in either order.
+If no target callback is due, wait for the cancel callback. Reuse storage
+only after these notifications settle and any rearmed work finishes.
+
+When *add()* queues a *.cancel* request it records *error.TooLate* for
+an already committed result, even inside an earlier callback in the same
+batch. The loop processes cancellation requests at the next tick and
+checks undecided requests again. An explicit *submit()* does not process
+cancellations. If it commits work first, cancellation reports *error.TooLate*
+even when the target callback has already returned or rearmed in the same
+tick. For example, a close submitted inside another callback can finish
+before its pending cancellation is processed.
+
+A successful cancellation prevents a pending operation from succeeding.
+An unsubmitted I/O request is dropped. A registered filter delivers
+*error.Canceled* once and is removed. A pending timer delivers *.cancel*
+once instead of expiring. These terminal notifications ignore *.rearm*.
+A timer reset replaces its deadline instead of delivering a cancellation.
+Canceling an already inactive target is a successful no-op.
+
+Once *submit()* queues a result, cancellation returns *error.TooLate*.
+The target callback runs once with the original result before the cancel
+callback and can rearm normally. The original operation determines ownership.
+
+- Read, pread, recv and recvfrom preserve the bytes and sender information.
+- Accept transfers the connected descriptor to the target callback, which
+  must close it or transfer ownership.
+- Connect, write, pwrite, send, sendto, shutdown and close retain their
+  original success or failure. Cancellation never repeats the syscall.
+- Mach port messages, process notifications, timer notifications and
+  cancellation results already queued remain with their target callbacks.
+
+A dispatched thread pool job or a pending cancellation request is also
+too late to recall. A worker callback can arrive after the cancel callback.
+
 # MEMORY ALLOCATIONS
 
 You'll notice that none of the Zig APIs take an allocator as an argument.
