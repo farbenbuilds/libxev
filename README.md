@@ -334,3 +334,43 @@ and epoll test suite.
  $ zig build test -Dtarget=wasm32-wasi -Dwasmtime
  ...
  ```
+
+## Downstream Windows compatibility
+
+Recompile Zig consumers that use the raw IOCP `recvfrom` operation. Use
+`addr.any` for the peer's generic `sockaddr`. On `x86_64-windows-gnu`, the
+nested `recvfrom` payload grew from 88 to 96 bytes to fit IPv6 peers.
+Update any fixed-size copies of that payload. The enclosing `Operation`
+and `Completion` remain 152 and 272 bytes respectively. The UDP callback
+API and opaque C completion storage are unchanged.
+
+IOCP cancellation can return `error.NotFound` when the kernel no longer
+has a matching request. Drain the target callback before reusing its
+storage. The original completion still owns its result.
+
+Windows `CancelError` and its `Timer.CancelError` and dynamic aliases
+include this error even though timer cancellation does not call CancelIoEx.
+Update exhaustive switches and use the exported error sets for callbacks
+that previously accepted only `error{Unexpected}`. The C timer callback
+still receives zero or a nonzero error code. Its signature and the opaque
+storage sizes are unchanged.
+
+Windows TCP connect requires a fresh socket for each attempt. You may
+bind it locally first. Let connect associate it with the completion port.
+Windows can report the same error for repeat associations with the same
+port and with another port. A failed association returns `error.Unexpected`
+before ConnectEx runs. Keep subsequent I/O on the owning loop.
+
+Keep the completion at a stable address and the socket open until every
+callback still due has returned. If you cancel a submitted connect, wait
+for both the cancellation and target callbacks. If cancellation suppresses
+a queued connect before submission, wait for the cancellation callback alone.
+
+Drain all operations before stopping or deinitializing the loop. The
+kernel can still access pending OVERLAPPED storage after the port closes.
+
+Windows `ConnectError` and the dynamic
+alias now include `ConnectionRefused` and `TimedOut`. Include both in
+exhaustive switches and use `ConnectError!void` in Zig callbacks.
+A loop timer expires independently of a Winsock timeout. The C API has
+no TCP connect callback.

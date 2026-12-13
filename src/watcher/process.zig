@@ -175,8 +175,37 @@ fn ProcessKqueue(comptime xev: type) type {
             _ = self;
         }
 
-        /// Wait for the process to exit. This will automatically call
-        /// `waitpid` or equivalent and report the exit status.
+        fn wait_result(pid: posix.pid_t, result: WaitError!u32) WaitError!u32 {
+            if (result) |code| {
+                reapProcess(pid);
+                return code;
+            } else |err| {
+                if (err != error.NoSuchProcess or pid <= 0) return err;
+            }
+
+            // A child can exit before EVFILT_PROC registration. Only consume
+            // a terminal status for this child, without blocking the loop.
+            var status: c_int = undefined;
+            while (true) {
+                const waited = posix.system.waitpid(pid, &status, posix.W.NOHANG);
+                switch (posix.errno(waited)) {
+                    .SUCCESS => {
+                        if (waited != pid) return error.NoSuchProcess;
+                        break;
+                    },
+                    .INTR => continue,
+                    .CHILD => return error.NoSuchProcess,
+                    else => |err| return posix.unexpectedErrno(err),
+                }
+            }
+            const bits: u32 = @bitCast(status);
+            if (posix.W.IFEXITED(bits)) return posix.W.EXITSTATUS(bits);
+            if (posix.W.IFSIGNALED(bits)) return 0;
+            return error.NoSuchProcess;
+        }
+
+        /// Wait for exit and reap the child. Keep this watcher the sole
+        /// reaper until the callback, since a reaped PID can be reused.
         pub fn wait(
             self: Self,
             loop: *xev.Loop,
@@ -206,24 +235,131 @@ fn ProcessKqueue(comptime xev: type) type {
                         c_inner: *xev.Completion,
                         r: xev.Result,
                     ) xev.CallbackAction {
-                        // Reap the process. We do this because our xev.Process
-                        // docs note that this is the equivalent of calling
-                        // `wait` on a process. The Linux side (pidfd) does this
-                        // automatically since the `waitid` syscall is used.
-                        if (r.proc) |_| {
-                            reapProcess(c_inner.op.proc.pid);
-                        } else |_| {}
-
                         return @call(.always_inline, cb, .{
                             common.userdataValue(Userdata, ud),
                             l_inner,
                             c_inner,
-                            if (r.proc) |v| v else |err| err,
+                            wait_result(c_inner.op.proc.pid, r.proc),
                         });
                     }
                 }).callback,
             };
             loop.add(c);
+        }
+
+        const WaitProbe = struct {
+            calls: usize = 0,
+            result: WaitError!u32 = undefined,
+
+            fn record(ud: ?*WaitProbe, _: *xev.Loop, _: *xev.Completion, result: WaitError!u32) xev.CallbackAction {
+                const probe = ud.?;
+                probe.calls += 1;
+                probe.result = result;
+                return .disarm;
+            }
+
+            fn inject(pid: posix.pid_t, failure: WaitError) !WaitProbe {
+                const testing = std.testing;
+                var loop = try xev.Loop.init(.{});
+                defer loop.deinit();
+                var watcher = try Self.init(pid);
+                defer watcher.deinit();
+                var probe: WaitProbe = .{};
+                var c: xev.Completion = .{};
+                watcher.wait(&loop, &c, WaitProbe, &probe, record);
+
+                // Reproduce the EV_ERROR queue state even on kernels that
+                // register an EVFILT_PROC watch on a zombie successfully.
+                try testing.expectEqual(&c, loop.submissions.pop().?);
+                c.flags.state = .dead;
+                c.result = .{ .proc = failure };
+                loop.completions.push(&c);
+                try loop.run(.no_wait);
+                try testing.expectEqual(1, probe.calls);
+                try testing.expectEqual(.dead, c.state());
+                try testing.expectEqual(0, loop.active);
+                try testing.expect(loop.submissions.empty() and loop.completions.empty());
+                return probe;
+            }
+
+            // sys/wait.h defines different id_t, P_PID and waitid options.
+            const Id = if (builtin.os.tag == .freebsd) i64 else u32;
+            extern "c" fn waitid(kind: c_int, id: Id, info: *posix.siginfo_t, options: c_int) c_int;
+
+            fn observe_exit(pid: posix.pid_t) !void {
+                const p_pid = if (builtin.os.tag == .freebsd) 0 else 1;
+                const exited_nowait = if (builtin.os.tag == .freebsd) posix.W.EXITED | posix.W.NOWAIT else 0x04 | 0x20;
+                for (0..2000) |_| {
+                    var info: posix.siginfo_t = undefined;
+                    info.pid = 0;
+                    const rc = waitid(p_pid, @intCast(pid), &info, exited_nowait | posix.W.NOHANG);
+                    switch (posix.errno(rc)) {
+                        .SUCCESS => if (info.pid == pid) return,
+                        .INTR => continue,
+                        else => |err| return posix.unexpectedErrno(err),
+                    }
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                }
+                return error.Timeout;
+            }
+
+            fn exited(command: []const u8, code: u32) !void {
+                const testing = std.testing;
+                const child = try std.process.spawn(testing.io, .{ .argv = &.{ "sh", "-c", command } });
+                const pid = child.id.?;
+                errdefer reapProcess(pid);
+                try observe_exit(pid);
+                const probe = try inject(pid, error.NoSuchProcess);
+                try testing.expectEqual(code, try probe.result);
+                var status: c_int = undefined;
+                try testing.expectEqual(posix.E.CHILD, posix.errno(posix.system.waitpid(pid, &status, posix.W.NOHANG)));
+            }
+        };
+
+        test "process wait registration race exits 0" {
+            try WaitProbe.exited("exit 0", 0);
+        }
+
+        test "process wait registration race exits 42" {
+            try WaitProbe.exited("exit 42", 42);
+        }
+
+        test "process wait registration race preserves signaled exit convention" {
+            try WaitProbe.exited("kill -KILL $$", 0);
+        }
+
+        test "process wait registration miss leaves a live child alone" {
+            var child = try std.process.spawn(std.testing.io, .{ .argv = &.{ "sh", "-c", "read line" }, .stdin = .pipe });
+            defer child.kill(std.testing.io);
+            const pid = child.id.?;
+            const probe = try WaitProbe.inject(pid, error.NoSuchProcess);
+            try std.testing.expectError(error.NoSuchProcess, probe.result);
+            var status: c_int = undefined;
+            try std.testing.expectEqual(0, posix.system.waitpid(pid, &status, posix.W.NOHANG));
+        }
+
+        test "process wait registration miss after reaping" {
+            var child = try std.process.spawn(std.testing.io, .{ .argv = &.{ "sh", "-c", "exit 42" } });
+            const pid = child.id.?;
+            _ = try child.wait(std.testing.io);
+            const probe = try WaitProbe.inject(pid, error.NoSuchProcess);
+            try std.testing.expectError(error.NoSuchProcess, probe.result);
+        }
+
+        test "process wait ignores unrelated PIDs and preserves other errors" {
+            const child = try std.process.spawn(std.testing.io, .{ .argv = &.{ "sh", "-c", "exit 42" } });
+            const pid = child.id.?;
+            defer reapProcess(pid);
+            try WaitProbe.observe_exit(pid);
+            for ([_]posix.pid_t{ 0, -1 }) |invalid| {
+                const probe = try WaitProbe.inject(invalid, error.NoSuchProcess);
+                try std.testing.expectError(error.NoSuchProcess, probe.result);
+            }
+            for ([_]WaitError{ error.Canceled, error.MissingKevent, error.Unexpected }) |failure| {
+                const probe = try WaitProbe.inject(pid, failure);
+                try std.testing.expectError(failure, probe.result);
+            }
+            try WaitProbe.observe_exit(pid);
         }
 
         test {

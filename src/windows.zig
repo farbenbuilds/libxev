@@ -342,6 +342,32 @@ pub const ws2_32 = struct {
         lpWSAData: *WSADATA,
     ) callconv(.winapi) i32;
 
+    pub const SIO_GET_EXTENSION_FUNCTION_POINTER = 0xc8000006;
+    pub const WSAID_CONNECTEX: win.GUID = .parse("{25a207b9-ddf3-4660-8ee9-76e58c74063e}");
+
+    /// Provider-specific ConnectEx entry point returned by WSAIoctl.
+    pub const ConnectEx = *const fn (
+        SOCKET,
+        *const posix.sockaddr,
+        i32,
+        ?*anyopaque,
+        u32,
+        ?*u32,
+        *OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+
+    pub extern "ws2_32" fn WSAIoctl(
+        s: SOCKET,
+        code: u32,
+        input: *const anyopaque,
+        input_size: u32,
+        output: *anyopaque,
+        output_size: u32,
+        bytes: *u32,
+        overlapped: ?*OVERLAPPED,
+        callback: ?*anyopaque,
+    ) callconv(.winapi) i32;
+
     pub extern "ws2_32" fn connect(
         s: SOCKET,
         name: *const posix.sockaddr,

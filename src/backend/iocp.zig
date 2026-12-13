@@ -94,8 +94,8 @@ pub const Loop = struct {
         return res;
     }
 
-    /// Deinitialize the loop, this closes the handle to the Completion Port. Any events that were
-    /// unprocessed are lost -- their callbacks will never be called.
+    /// Drain all operations before closing the port. The kernel may still
+    /// access an outstanding completion's OVERLAPPED after the port closes.
     pub fn deinit(self: *Loop) void {
         windows.CloseHandle(self.iocp_handle);
     }
@@ -312,11 +312,16 @@ pub const Loop = struct {
                 }
             }
 
-            // If we have processed enough event, we break out of the loop.
-            if (wait_rem == 0) break;
+            // Local callbacks can stop the loop or retire the last active operation.
+            if (wait == 0) {
+                if (self.flags.stopped or self.active == 0) break;
+            } else if (wait_rem == 0) break;
 
             // Determine our next timeout based on the timers.
             const timeout: ?windows.DWORD = timeout: {
+                // Poll one batch even when local work was already dispatched.
+                if (wait == 0) break :timeout 0;
+
                 // If we have a timer, we want to set the timeout to our next timer value. If we
                 // have no timer, we wait forever.
                 const t = self.timers.peek() orelse break :timeout null;
@@ -357,7 +362,7 @@ pub const Loop = struct {
                     const completion: *Completion = @ptrFromInt(entry.lpCompletionKey);
                     completion.result = .{ .job_object = .{
                         .message = .{
-                            .type = @enumFromInt(entry.dwNumberOfBytesTransferred),
+                            .type = @fromBackingInt(@intCast(entry.dwNumberOfBytesTransferred)),
                             .value = @intFromPtr(entry.lpOverlapped),
                         },
                     } };
@@ -551,14 +556,11 @@ pub const Loop = struct {
             .close => |v| .{ .result = .{ .close = windows.CloseHandle(v.fd) } },
 
             .connect => |*v| action: {
-                const result = windows.ws2_32.connect(asSocket(v.socket), &v.addr.any, @as(i32, @intCast(v.addr.getOsSockLen())));
-                if (result != 0) {
-                    const err = windows.ws2_32.WSAGetLastError();
-                    break :action switch (err) {
-                        else => .{ .result = .{ .connect = windows.unexpectedWSAError(err) } },
-                    };
-                }
-                break :action .{ .result = .{ .connect = {} } };
+                completion.reset();
+                start_connect(self.iocp_handle, asSocket(v.socket), &v.addr, &completion.overlapped) catch |err|
+                    break :action .{ .result = .{ .connect = err } };
+                // Immediate success also posts a completion packet.
+                break :action .{ .submitted = {} };
             },
 
             .read => |*v| action: {
@@ -706,13 +708,15 @@ pub const Loop = struct {
 
                 var flags: u32 = 0;
 
+                // Winsock overwrites the capacity with the sender length on each receive.
+                v.addr_size = @sizeOf(net.Address);
                 const result = windows.ws2_32.WSARecvFrom(
                     asSocket(v.fd),
                     @as([*]windows.WSABUF, @ptrCast(&v.wsa_buffer)),
                     1,
                     null,
                     &flags,
-                    &v.addr,
+                    &v.addr.any,
                     @as(*i32, @ptrCast(&v.addr_size)),
                     &completion.overlapped,
                     null,
@@ -829,22 +833,13 @@ pub const Loop = struct {
                 // active count.
             },
 
-            .accept => |*v| {
-                if (completion.flags.state == .active) {
-                    const result = windows.kernel32.CancelIoEx(asSocket(v.socket), &completion.overlapped);
-                    cancel_result.?.* = if (result == windows.FALSE)
-                        windows.unexpectedError(windows.kernel32.GetLastError())
-                    else {};
-                }
-            },
-
-            inline .read, .pread, .write, .pwrite, .recv, .send, .sendto, .recvfrom => |*v| {
-                if (completion.flags.state == .active) {
-                    const result = windows.kernel32.CancelIoEx(asSocket(v.fd), &completion.overlapped);
-                    cancel_result.?.* = if (result == windows.FALSE)
-                        windows.unexpectedError(windows.kernel32.GetLastError())
-                    else {};
-                }
+            .accept, .connect, .read, .pread, .write, .pwrite, .recv, .send, .sendto, .recvfrom => {
+                if (completion.flags.state != .active) return;
+                if (windows.kernel32.CancelIoEx(completion.handle().?, &completion.overlapped) != windows.FALSE) return;
+                cancel_result.?.* = switch (windows.kernel32.GetLastError()) {
+                    .NOT_FOUND => error.NotFound,
+                    else => |err| windows.unexpectedError(err),
+                };
             },
 
             else => @panic("Not implemented"),
@@ -881,6 +876,75 @@ pub const Loop = struct {
 /// Convenience to convert from windows.HANDLE to windows.ws2_32.SOCKET (which are the same thing).
 inline fn asSocket(h: windows.HANDLE) windows.ws2_32.SOCKET {
     return @as(windows.ws2_32.SOCKET, @ptrCast(h));
+}
+
+fn connect_error(err: windows.ws2_32.WinsockError) ConnectError {
+    return switch (err) {
+        .WSAECONNREFUSED => error.ConnectionRefused,
+        .WSAETIMEDOUT => error.TimedOut,
+        .WSA_OPERATION_ABORTED => error.Canceled,
+        else => windows.unexpectedWSAError(err),
+    };
+}
+
+fn start_connect(
+    port: windows.HANDLE,
+    sock: windows.ws2_32.SOCKET,
+    addr: *const net.Address,
+    overlapped: *windows.OVERLAPPED,
+) ConnectError!void {
+    const ws = windows.ws2_32;
+    // A repeated association can fail identically for this port or a
+    // different one. Connect must establish ownership before issuing I/O.
+    if (sock == asSocket(windows.INVALID_HANDLE_VALUE)) return error.Unexpected;
+    const owner = windows.kernel32.CreateIoCompletionPort(sock, port, 0, 0) orelse {
+        const err = windows.kernel32.GetLastError();
+        if (err == .INVALID_PARAMETER) return error.Unexpected;
+        return windows.unexpectedError(err);
+    };
+    if (owner != port) return error.Unexpected;
+
+    // ConnectEx requires a bound socket. Preserve the caller's local endpoint.
+    var local: net.Address = undefined;
+    var len: i32 = @sizeOf(net.Address);
+    if (ws.getsockname(sock, &local.any, &len) != 0) {
+        const err = ws.WSAGetLastError();
+        if (err != .WSAEINVAL) return connect_error(err);
+        local = std.mem.zeroes(net.Address);
+        local.any.family = addr.any.family;
+        if (ws.bind(sock, &local.any, @intCast(local.getOsSockLen())) != 0)
+            return connect_error(ws.WSAGetLastError());
+    }
+
+    // Extension pointers belong to the socket provider.
+    var connect_ex: ws.ConnectEx = undefined;
+    var bytes: u32 = 0;
+    if (ws.WSAIoctl(
+        sock,
+        ws.SIO_GET_EXTENSION_FUNCTION_POINTER,
+        &ws.WSAID_CONNECTEX,
+        @sizeOf(std.os.windows.GUID),
+        @ptrCast(&connect_ex),
+        @sizeOf(ws.ConnectEx),
+        &bytes,
+        null,
+        null,
+    ) != 0) return connect_error(ws.WSAGetLastError());
+    if (bytes != @sizeOf(ws.ConnectEx)) return error.Unexpected;
+
+    if (connect_ex(sock, &addr.any, @intCast(addr.getOsSockLen()), null, 0, null, overlapped) != windows.FALSE) return;
+    const err = ws.WSAGetLastError();
+    if (err != .WSA_IO_PENDING) return connect_error(err);
+}
+
+fn finish_connect(sock: windows.ws2_32.SOCKET, overlapped: *windows.OVERLAPPED) ConnectError!void {
+    const ws = windows.ws2_32;
+    var bytes: u32 = 0;
+    var flags: u32 = 0;
+    if (ws.WSAGetOverlappedResult(sock, overlapped, &bytes, windows.FALSE, &flags) == windows.FALSE)
+        return connect_error(ws.WSAGetLastError());
+    if (ws.setsockopt(sock, ws.SOL.SOCKET, ws.SO.UPDATE_CONNECT_CONTEXT, "", 0) != 0)
+        return connect_error(ws.WSAGetLastError());
 }
 
 fn iocpShutdown(sock: windows.ws2_32.SOCKET, how: ShutdownHow) ShutdownError!void {
@@ -994,7 +1058,7 @@ pub const Completion = struct {
     /// Returns a handle for the current operation if it makes sense.
     fn handle(self: Completion) ?windows.HANDLE {
         return switch (self.op) {
-            inline .accept => |*v| v.socket,
+            inline .accept, .connect => |*v| v.socket,
             inline .read, .pread, .write, .pwrite, .recv, .send, .recvfrom, .sendto => |*v| v.fd,
             else => null,
         };
@@ -1004,10 +1068,12 @@ pub const Completion = struct {
     /// operation for the completion.
     pub fn perform(self: *Completion) Result {
         return switch (self.op) {
-            .noop, .close, .connect, .shutdown, .timer, .cancel => {
+            .noop, .close, .shutdown, .timer, .cancel => {
                 std.log.warn("perform op={s}", .{@tagName(self.op)});
                 unreachable;
             },
+
+            .connect => |v| .{ .connect = finish_connect(asSocket(v.socket), &self.overlapped) },
 
             .accept => |*v| {
                 var bytes_transferred: u32 = 0;
@@ -1279,6 +1345,7 @@ pub const Operation = union(OperationType) {
         fd: windows.HANDLE,
     },
 
+    /// Use a fresh socket with no prior completion port association.
     connect: struct {
         socket: windows.HANDLE,
         addr: net.Address,
@@ -1333,8 +1400,8 @@ pub const Operation = union(OperationType) {
     recvfrom: struct {
         fd: windows.HANDLE,
         buffer: ReadBuffer,
-        addr: posix.sockaddr = undefined,
-        addr_size: posix.socklen_t = @sizeOf(posix.sockaddr),
+        addr_size: posix.socklen_t = @sizeOf(net.Address),
+        addr: net.Address = undefined,
         wsa_buffer: windows.WSABUF = undefined,
     },
 
@@ -1381,6 +1448,8 @@ pub const Result = union(OperationType) {
 };
 
 pub const CancelError = error{
+    /// No matching kernel request remains. Still drain the target callback.
+    NotFound,
     Unexpected,
 };
 
@@ -1398,6 +1467,8 @@ pub const CloseError = error{
 };
 
 pub const ConnectError = error{
+    ConnectionRefused,
+    TimedOut,
     Canceled,
     Unexpected,
 };
@@ -2435,4 +2506,455 @@ test "iocp: timer_carries_second" {
     var loop: Loop = undefined;
     loop.cached_now = 4_999_500_000;
     try std.testing.expectEqual(6_001_500_000, loop.timer_next(1002));
+}
+
+test "iocp: no_wait polls one ready batch after local completions" {
+    const testing = std.testing;
+    const Probe = struct {
+        local: bool = false,
+        packets: usize = 0,
+        message: windows.exp.JOB_OBJECT_MSG_TYPE = undefined,
+        post_result: windows.PostQueuedCompletionStatusError!void = {},
+
+        fn callback(ud: ?*anyopaque, loop: *Loop, c: *Completion, result: Result) CallbackAction {
+            const probe: *@This() = @ptrCast(@alignCast(ud.?));
+            if (result == .noop) {
+                probe.local = true;
+                return .disarm;
+            }
+
+            assert(probe.local);
+            probe.message = (result.job_object catch return .disarm).message.type;
+            probe.packets += 1;
+            if (probe.packets != 1) return .disarm;
+
+            // Only a second dequeue can observe a packet posted during dispatch.
+            const exit = windows.exp.JOB_OBJECT_MSG_TYPE.JOB_OBJECT_MSG_EXIT_PROCESS;
+            probe.post_result = windows.PostQueuedCompletionStatus(loop.iocp_handle, @backingInt(exit), @intFromPtr(c), null);
+            return .rearm;
+        }
+    };
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var probe: Probe = .{};
+    // Use the keyed packet path without attaching a process to a job.
+    var target: Completion = .{
+        .op = .{ .job_object = .{ .job = loop.iocp_handle, .userdata = null, .associated = true } },
+        .callback = Probe.callback,
+        .userdata = &probe,
+    };
+    loop.add(&target);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, loop.active);
+    try testing.expectEqual(0, probe.packets);
+
+    var local: Completion = .{
+        .result = .{ .noop = {} },
+        .callback = Probe.callback,
+        .userdata = &probe,
+    };
+    loop.completions.push(&local);
+    const start = windows.exp.JOB_OBJECT_MSG_TYPE.JOB_OBJECT_MSG_NEW_PROCESS;
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, @backingInt(start), @intFromPtr(&target), null);
+    try loop.run(.no_wait);
+    try testing.expect(probe.local);
+    try testing.expectEqual(1, probe.packets);
+    try testing.expectEqual(start, probe.message);
+    try probe.post_result;
+    try testing.expect(target.state() == .active);
+    try testing.expect(target.result == null);
+    try testing.expectEqual(1, loop.active);
+
+    try loop.run(.no_wait);
+    try testing.expectEqual(2, probe.packets);
+    try testing.expectEqual(.JOB_OBJECT_MSG_EXIT_PROCESS, probe.message);
+    try testing.expect(target.state() == .dead);
+    try testing.expectEqual(0, loop.active);
+    try testing.expect(loop.done());
+}
+
+test "iocp: no_wait only consumes null wakeups while active and running" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+    var local: Completion = .{ .result = .{ .noop = {} } };
+    loop.completions.push(&local);
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, 0, 0, null);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, try windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 0, false));
+
+    var timer: Completion = undefined;
+    loop.timer(&timer, 60_000, null, noopCallback);
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, 0, 0, null);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, loop.active);
+    try testing.expectError(error.Timeout, windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 0, false));
+
+    local.callback = struct {
+        fn stop(_: ?*anyopaque, l: *Loop, _: *Completion, _: Result) CallbackAction {
+            l.stop();
+            return .disarm;
+        }
+    }.stop;
+    loop.completions.push(&local);
+    try windows.PostQueuedCompletionStatus(loop.iocp_handle, 0, 0, null);
+    try loop.run(.no_wait);
+    try testing.expect(loop.stopped());
+    try testing.expectEqual(1, try windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 0, false));
+}
+
+const SocketProbe = struct {
+    calls: usize = 0,
+    result: Result = undefined,
+
+    fn record(ud: ?*anyopaque, _: *Loop, _: *Completion, result: Result) CallbackAction {
+        const probe: *SocketProbe = @ptrCast(@alignCast(ud.?));
+        probe.calls += 1;
+        probe.result = result;
+        return .disarm;
+    }
+
+    fn socket(family: i32) !windows.HANDLE {
+        return try windows.WSASocketW(family, windows.ws2_32.SOCK.STREAM, windows.ws2_32.IPPROTO.TCP, null, 0, windows.ws2_32.WSA_FLAG_OVERLAPPED);
+    }
+
+    fn bind(fd: windows.HANDLE, address: *net.Address) !void {
+        try iocpBind(asSocket(fd), &address.any, address.getOsSockLen());
+        var len: i32 = @sizeOf(net.Address);
+        try std.testing.expectEqual(0, windows.ws2_32.getsockname(asSocket(fd), &address.any, &len));
+    }
+
+    // Windows can defer updating OVERLAPPED until dequeue. Check the real
+    // packet on this isolated port and restore it once for loop dispatch.
+    fn check_and_repost(loop: *Loop, c: *Completion) !void {
+        const testing = std.testing;
+        var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+        const count = try windows.GetQueuedCompletionStatusEx(loop.iocp_handle, &entries, 2000, false);
+        try testing.expectEqual(1, count);
+        const entry = entries[0];
+        try testing.expectEqual(0, entry.lpCompletionKey);
+        try testing.expectEqual(&c.overlapped, entry.lpOverlapped);
+
+        var bytes: u32 = 0;
+        var flags: u32 = 0;
+        const ok = windows.ws2_32.WSAGetOverlappedResult(asSocket(c.handle().?), &c.overlapped, &bytes, windows.FALSE, &flags);
+        try testing.expect(ok != windows.FALSE);
+        try testing.expectEqual(entry.dwNumberOfBytesTransferred, bytes);
+        try windows.PostQueuedCompletionStatus(loop.iocp_handle, entry.dwNumberOfBytesTransferred, entry.lpCompletionKey, entry.lpOverlapped);
+    }
+
+    fn cancel_completed(loop: *Loop, c: *Completion, probe: *SocketProbe, prior_calls: usize) !void {
+        const testing = std.testing;
+        try testing.expectEqual(.active, c.flags.state);
+        try testing.expect(c.result == null);
+        try testing.expectEqual(prior_calls, probe.calls);
+        try testing.expectEqual(1, loop.active);
+        var cancellation: SocketProbe = .{};
+        var cancel: Completion = .{
+            .op = .{ .cancel = .{ .c = c } },
+            .userdata = &cancellation,
+            .callback = SocketProbe.record,
+        };
+        loop.add(&cancel);
+        // Keep both completions live even if dispatch fails. Event signaling
+        // can precede packet delivery, so bound the wait for the original.
+        errdefer if (cancel.state() != .dead or c.state() != .dead) @panic("cancellation did not drain");
+        const deadline = windows.QueryPerformanceCounter() + 2 * windows.QueryPerformanceFrequency();
+        while (!loop.done() and windows.QueryPerformanceCounter() < deadline) try loop.run(.no_wait);
+        try testing.expectEqual(.dead, c.state());
+        try testing.expectEqual(.dead, cancel.state());
+        try testing.expectEqual(0, loop.active);
+        try testing.expectEqual(prior_calls + 1, probe.calls);
+        try testing.expectEqual(1, cancellation.calls);
+        try testing.expectError(error.NotFound, cancellation.result.cancel);
+    }
+};
+
+const SendEvent = struct {
+    extern "ws2_32" fn WSACreateEvent() callconv(.winapi) ?windows.HANDLE;
+    extern "kernel32" fn WaitForSingleObject(handle: windows.HANDLE, timeout: u32) callconv(.winapi) u32;
+};
+
+const CompletedCase = enum { send, accept, send_original };
+
+fn test_completed_cancel(case: CompletedCase) !void {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(windows.ws2_32.AF.INET);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+    const client = try SocketProbe.socket(windows.ws2_32.AF.INET);
+    defer iocpClose(client);
+    try testing.expectEqual(0, windows.ws2_32.connect(asSocket(client), &address.any, @intCast(address.getOsSockLen())));
+
+    var target: SocketProbe = .{};
+    const event = switch (case) {
+        .send_original => SendEvent.WSACreateEvent() orelse return error.EventCreationFailed,
+        .send, .accept => null,
+    };
+    defer if (event) |handle| windows.CloseHandle(handle);
+    var c: Completion = .{
+        .op = if (case == .accept) .{ .accept = .{ .socket = listener } } else .{ .send = .{ .fd = client, .buffer = .{ .slice = "hello" } } },
+        .userdata = &target,
+        .callback = SocketProbe.record,
+    };
+    // A normal event handle leaves IOCP notification enabled. WSASend
+    // signals the event without requiring us to remove the original packet.
+    c.overlapped.hEvent = event;
+    loop.add(&c);
+    errdefer if (c.state() != .dead) @panic("send or accept still in flight");
+    try loop.submit();
+    if (event) |handle| {
+        try testing.expectEqual(0, SendEvent.WaitForSingleObject(handle, 2000));
+    } else {
+        try SocketProbe.check_and_repost(&loop, &c);
+    }
+    const accepted = if (case == .accept) c.op.accept.internal_accept_socket else null;
+    // The callback can transfer ownership before a cancellation assertion fails.
+    defer if (target.calls != 0 and target.result == .accept) {
+        if (target.result.accept catch null) |socket| iocpClose(socket);
+    };
+    try SocketProbe.cancel_completed(&loop, &c, &target, 0);
+    if (case == .accept) {
+        const socket = try target.result.accept;
+        try testing.expectEqual(accepted, socket);
+    } else {
+        try testing.expectEqual(5, try target.result.send);
+    }
+}
+
+test "iocp: completed send cancellation" {
+    try test_completed_cancel(.send);
+}
+
+test "iocp: completed backlog accept cancellation" {
+    try test_completed_cancel(.accept);
+}
+
+test "iocp: completed send cancellation with original packet" {
+    try test_completed_cancel(.send_original);
+}
+
+test "iocp: queued and dead socket cancellation skip the kernel" {
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var target: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .accept = .{ .socket = windows.INVALID_HANDLE_VALUE } },
+        .userdata = &target,
+        .callback = SocketProbe.record,
+    };
+    loop.add(&c);
+    for (0..2) |_| {
+        var probe: SocketProbe = .{};
+        var cancel: Completion = .{
+            .op = .{ .cancel = .{ .c = &c } },
+            .userdata = &probe,
+            .callback = SocketProbe.record,
+        };
+        loop.add(&cancel);
+        try loop.run(.until_done);
+        try std.testing.expectEqual(1, probe.calls);
+        try probe.result.cancel;
+        try std.testing.expectEqual(.dead, c.state());
+        try std.testing.expectEqual(0, target.calls);
+    }
+}
+
+fn test_connect_slot(ipv6: bool) !void {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    const local = if (ipv6) try net.Address.parseIp6("::1", 0) else try net.Address.parseIp4("127.0.0.1", 0);
+    var address = local;
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 4);
+
+    var probe: SocketProbe = .{};
+    var c: Completion = .{ .userdata = &probe, .callback = SocketProbe.record };
+    for (0..2) |i| {
+        const client = try SocketProbe.socket(address.any.family);
+        defer iocpClose(client);
+        var bound = local;
+        if (i == 1) try SocketProbe.bind(client, &bound);
+        c.op = .{ .connect = .{ .socket = client, .addr = address } };
+        loop.add(&c);
+        try loop.submit();
+        try testing.expectEqual(i, probe.calls);
+        try testing.expect(c.result == null);
+        try testing.expectEqual(.active, c.flags.state);
+        try testing.expectEqual(1, loop.active);
+        try loop.run(.until_done);
+        try testing.expectEqual(i + 1, probe.calls);
+        try probe.result.connect;
+        try testing.expectEqual(.dead, c.state());
+        var actual: net.Address = undefined;
+        var len: i32 = @sizeOf(net.Address);
+        try testing.expectEqual(0, windows.ws2_32.getsockname(asSocket(client), &actual.any, &len));
+        if (i == 1) try testing.expectEqual(bound.in.port, actual.in.port);
+        var seconds: u32 = undefined;
+        len = @sizeOf(u32);
+        try testing.expectEqual(0, windows.ws2_32.getsockopt(asSocket(client), windows.ws2_32.SOL.SOCKET, windows.ws2_32.SO.CONNECT_TIME, @ptrCast(&seconds), &len));
+        try testing.expect(seconds != std.math.maxInt(u32));
+    }
+}
+
+test "iocp: connect IPv4 submit and prebound reuse" {
+    try test_connect_slot(false);
+}
+
+test "iocp: connect IPv6 submit and prebound reuse" {
+    try test_connect_slot(true);
+}
+
+test "iocp: connect refusal beats a live deadline" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const reserved = try SocketProbe.socket(address.any.family);
+    defer iocpClose(reserved);
+    try SocketProbe.bind(reserved, &address);
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = client, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    var deadline: Completion = .{};
+    var timer: SocketProbe = .{};
+    loop.timer(&deadline, 10000, &timer, SocketProbe.record);
+    loop.add(&c);
+    try loop.run(.once);
+    try testing.expectEqual(0, timer.calls);
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectError(error.ConnectionRefused, probe.result.connect);
+    var cancel: Completion = .{ .op = .{ .cancel = .{ .c = &deadline } } };
+    loop.add(&cancel);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, timer.calls);
+    try testing.expectEqual(.cancel, try timer.result.timer);
+}
+
+test "iocp: connect deadline expires before port dispatch and cancellation drains" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = client, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    var timer: SocketProbe = .{};
+    var deadline: Completion = .{};
+    loop.timer(&deadline, 1, &timer, SocketProbe.record);
+    loop.add(&c);
+    try loop.submit();
+    try std.Io.sleep(testing.io, .fromMilliseconds(5), .awake);
+    try loop.run(.once);
+    try testing.expectEqual(1, timer.calls);
+    try testing.expectEqual(.expiration, try timer.result.timer);
+    try testing.expectEqual(0, probe.calls);
+    var cancellation: SocketProbe = .{};
+    var cancel: Completion = .{ .op = .{ .cancel = .{ .c = &c } }, .userdata = &cancellation, .callback = SocketProbe.record };
+    loop.add(&cancel);
+    try loop.run(.until_done);
+    try testing.expectEqual(1, cancellation.calls);
+    try testing.expectEqual(1, probe.calls);
+    cancellation.result.cancel catch |err| try testing.expectEqual(error.NotFound, err);
+    probe.result.connect catch |err| try testing.expectEqual(error.Canceled, err);
+    try testing.expectEqual(0, loop.active);
+}
+
+test "iocp: connect cancellation after a prior submission error" {
+    const testing = std.testing;
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = windows.INVALID_HANDLE_VALUE, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    loop.add(&c);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectError(error.Unexpected, probe.result.connect);
+
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    c.op.connect.socket = client;
+    loop.add(&c);
+    errdefer if (c.state() != .dead) @panic("connect still in flight");
+    try loop.submit();
+    try SocketProbe.check_and_repost(&loop, &c);
+    try SocketProbe.cancel_completed(&loop, &c, &probe, 1);
+    try probe.result.connect;
+    try testing.expectEqual(0, loop.active);
+}
+
+test "iocp: connect rejects a socket owned by another loop before submission" {
+    const testing = std.testing;
+    var owner = try Loop.init(.{});
+    defer owner.deinit();
+    var other = try Loop.init(.{});
+    defer other.deinit();
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try SocketProbe.socket(address.any.family);
+    defer iocpClose(listener);
+    try SocketProbe.bind(listener, &address);
+    try iocpListen(asSocket(listener), 1);
+    const client = try SocketProbe.socket(address.any.family);
+    defer iocpClose(client);
+    try owner.associate_fd(client);
+
+    var probe: SocketProbe = .{};
+    var c: Completion = .{
+        .op = .{ .connect = .{ .socket = client, .addr = address } },
+        .userdata = &probe,
+        .callback = SocketProbe.record,
+    };
+    other.add(&c);
+    try other.submit();
+    try testing.expectEqual(0, probe.calls);
+    if (c.result == null) {
+        // Bound the regression path and consume the stray packet without
+        // dispatching it against the owner's zero active count.
+        var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+        try testing.expectEqual(1, try windows.GetQueuedCompletionStatusEx(owner.iocp_handle, &entries, 2000, false));
+        try testing.expectEqual(&c.overlapped, entries[0].lpOverlapped);
+        try testing.expectEqual(1, other.active);
+        return error.ConnectDeliveredToWrongLoop;
+    }
+    try other.run(.no_wait);
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectError(error.Unexpected, probe.result.connect);
+    try testing.expectEqual(.dead, c.state());
+    try testing.expect(other.done());
+    try testing.expect(owner.done());
+    var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
+    try testing.expectError(error.Timeout, windows.GetQueuedCompletionStatusEx(owner.iocp_handle, &entries, 0, false));
 }
